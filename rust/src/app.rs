@@ -1,0 +1,3685 @@
+use std::collections::HashSet;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
+use ratatui::style::Color;
+
+use crate::actions::{
+    action_command, action_steps, actions, file_actions, find_action, find_action_by_key,
+    unavailable_reason, validate_action_arg, ActionDef,
+};
+use crate::clipboard::copy_text;
+use crate::diff::load_file_diff;
+use crate::discover::{spawn_load_repos, DiscoverOptions, LoadMessage};
+use crate::git::{load_remote_for, read_repo_status};
+use crate::refs::{list_branches, list_commits};
+use crate::store::RepoStore;
+use crate::theme;
+use crate::types::{
+    ActionId, BatchResult, ChangedFile, FileDiff, ListRow, RepoInfo, SortField,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    List,
+    Batch,
+    Diff,
+    Help,
+    Result,
+    Confirm,
+    Picker,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HitId {
+    Toolbar(String),
+    MenuItem(usize),
+    InputConfirm,
+    InputCancel,
+    ListRow(usize),
+    ListSel(usize),
+    ListFold(usize),
+    DetailFile(usize),
+    DiffFile(usize),
+    DiffBtn(&'static str),
+    BatchBack,
+    BatchItem(usize),
+    ConfirmYes,
+    ConfirmNo,
+    PickerItem(usize),
+    PickerBtn(String),
+    ResultBtn(&'static str),
+    HelpBtn(&'static str),
+    Toast,
+    ScrollBar(ScrollArea),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollArea {
+    List,
+    Diff,
+    Result,
+    Help,
+    Batch,
+    Picker,
+    Menu,
+}
+
+#[derive(Debug, Clone)]
+pub struct HitRegion {
+    pub rect: Rect,
+    pub id: HitId,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastState {
+    pub message: String,
+    pub color: Color,
+    pub expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub enum InputPurpose {
+    Filter,
+    Prompt {
+        action: ActionId,
+        targets: Vec<RepoInfo>,
+        skip_unavailable: bool,
+        return_mode: Mode,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct InputState {
+    pub purpose: InputPurpose,
+    pub label: String,
+    pub placeholder: String,
+    pub value: String,
+    pub cursor: usize,
+    pub error: Option<String>,
+    pub validate: Option<fn(&str) -> Option<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKind {
+    Sort,
+    Overflow,
+    Context,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryKind {
+    Item,
+    Header(String),
+    Separator,
+}
+
+#[derive(Debug, Clone)]
+pub enum MenuAction {
+    None,
+    Toolbar(String),
+    SortField(SortField),
+    SortDir(bool),
+    ContextGit(ActionId),
+    ContextOpenDiff,
+    ContextRefresh,
+    ContextCopyRel,
+    ContextCopyAbs,
+    ContextCopyRemote,
+    DirToggleCollapse(String),
+    DirOnly(String),
+    DirSelect { dir: String, select: bool },
+    DirCopy { dir: String, abs: bool },
+    FileOpenDiff,
+    FileAction(ActionId),
+    FileCopy { abs: bool },
+}
+
+#[derive(Debug, Clone)]
+pub struct MenuEntry {
+    pub kind: EntryKind,
+    pub label: String,
+    pub hint: String,
+    pub action: MenuAction,
+    pub enabled: bool,
+    pub danger: bool,
+    pub active: bool,
+}
+
+impl MenuEntry {
+    pub fn header(label: &str) -> Self {
+        MenuEntry {
+            kind: EntryKind::Header(label.to_string()),
+            label: label.to_string(),
+            hint: String::new(),
+            action: MenuAction::None,
+            enabled: false,
+            danger: false,
+            active: false,
+        }
+    }
+    pub fn separator() -> Self {
+        MenuEntry {
+            kind: EntryKind::Separator,
+            label: String::new(),
+            hint: String::new(),
+            action: MenuAction::None,
+            enabled: false,
+            danger: false,
+            active: false,
+        }
+    }
+    pub fn item(
+        label: &str,
+        hint: &str,
+        action: MenuAction,
+        enabled: bool,
+        danger: bool,
+        active: bool,
+    ) -> Self {
+        MenuEntry {
+            kind: EntryKind::Item,
+            label: label.to_string(),
+            hint: hint.to_string(),
+            action,
+            enabled,
+            danger,
+            active,
+        }
+    }
+    pub fn is_selectable(&self) -> bool {
+        matches!(self.kind, EntryKind::Item) && self.enabled
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ContextTarget {
+    Repo {
+        targets: Vec<RepoInfo>,
+        summary: String,
+        single: bool,
+    },
+    Dir {
+        dir: String,
+        repos: Vec<RepoInfo>,
+        summary: String,
+    },
+    File {
+        repo_path: String,
+        repo_abs: String,
+        repo: RepoInfo,
+        file: ChangedFile,
+        display_path: String,
+        from_diff: bool,
+    },
+}
+
+impl ContextTarget {
+    pub fn targets(&self) -> Vec<RepoInfo> {
+        match self {
+            ContextTarget::Repo { targets, .. } => targets.clone(),
+            ContextTarget::Dir { repos, .. } => repos.clone(),
+            ContextTarget::File { repo, .. } => vec![repo.clone()],
+        }
+    }
+    pub fn summary(&self) -> String {
+        match self {
+            ContextTarget::Repo { summary, .. } => summary.clone(),
+            ContextTarget::Dir { summary, .. } => summary.clone(),
+            ContextTarget::File { display_path, .. } => format!("目标：{}", display_path),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MenuState {
+    pub kind: MenuKind,
+    pub title: String,
+    pub summary: String,
+    pub entries: Vec<MenuEntry>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub x: u16,
+    pub y: u16,
+    pub box_rect: Rect,
+    pub visible_rows: usize,
+    pub ctx: Option<ContextTarget>,
+    pub pointer_x: u16,
+    pub pointer_y: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerKind {
+    Branch,
+    Commit,
+}
+
+#[derive(Debug, Clone)]
+pub struct PickerItem {
+    pub label: String,
+    pub hint: String,
+    pub active: bool,
+    pub disabled: bool,
+    pub reason: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PickerButton {
+    pub id: String,
+    pub label: String,
+    pub danger: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PickerState {
+    pub kind: PickerKind,
+    pub title: String,
+    pub summary: String,
+    pub items: Vec<PickerItem>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub loading: bool,
+    pub loading_more: bool,
+    pub error: Option<String>,
+    pub empty_text: String,
+    pub has_more: bool,
+    pub action: ActionId,
+    pub targets: Vec<RepoInfo>,
+    pub primary_path: String,
+    pub origin_batch: bool,
+    pub skip_unavailable: bool,
+    pub seq: u64,
+    pub buttons: Vec<PickerButton>,
+    pub box_rect: Rect,
+    pub list_height: usize,
+    pub scroll_max: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiffState {
+    pub repo: RepoInfo,
+    pub files: Vec<ChangedFile>,
+    pub selected: usize,
+    pub file_scroll: usize,
+    pub scroll: usize,
+    pub diff: Option<FileDiff>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub seq: u64,
+    pub view_h: usize,
+    pub max_scroll: usize,
+    pub files_view_h: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResultState {
+    pub action: ActionId,
+    pub title: String,
+    pub results: Vec<BatchResult>,
+    pub total: usize,
+    pub done: usize,
+    pub executing: bool,
+    pub scroll: usize,
+    pub view_h: usize,
+    pub max_scroll: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfirmState {
+    pub action: ActionId,
+    pub arg: String,
+    pub targets: Vec<RepoInfo>,
+    pub skip_unavailable: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchState {
+    pub selected: usize,
+    pub scroll: usize,
+    pub view_h: usize,
+}
+
+#[derive(Debug)]
+pub enum AppEvent {
+    Load(LoadMessage),
+    BatchProgress { done: usize, total: usize },
+    BatchDone { results: Vec<BatchResult> },
+    RepoRefreshed(RepoInfo),
+    RefreshComplete { count: usize },
+    RemoteLoaded { abs_path: String, remote: String },
+    Branches { seq: u64, repo_abs: String, result: Result<Vec<crate::refs::BranchInfo>, String> },
+    Commits { seq: u64, skip: usize, result: Result<(Vec<crate::refs::CommitInfo>, bool), String> },
+    DiffLoaded { seq: u64, result: FileDiff },
+}
+
+pub struct App {
+    pub store: RepoStore,
+    pub root: String,
+    pub opts: DiscoverOptions,
+    pub concurrency: usize,
+    pub mode: Mode,
+    pub rows: Vec<ListRow>,
+    pub cursor: usize,
+    pub cursor_key: Option<String>,
+    pub list_scroll: usize,
+    pub list_view_h: usize,
+    pub list_max_scroll: usize,
+    pub diff_scroll: usize,
+    pub diff_view_h: usize,
+    pub diff_max_scroll: usize,
+    pub detail_files: Vec<ChangedFile>,
+    pub detail_repo_abs: Option<String>,
+    pub help_scroll: usize,
+    pub help_view_h: usize,
+    pub help_max_scroll: usize,
+    pub help_wrapped: Vec<HelpLine>,
+    pub result_scroll: usize,
+    pub result_view_h: usize,
+    pub result_max_scroll: usize,
+    pub loading: bool,
+    pub scanning: bool,
+    pub load_done: usize,
+    pub load_total: usize,
+    pub busy: bool,
+    pub status: (String, Color),
+    pub toast: Option<ToastState>,
+    pub input: Option<InputState>,
+    pub menu: Option<MenuState>,
+    pub picker: Option<PickerState>,
+    pub diff: Option<DiffState>,
+    pub result: Option<ResultState>,
+    pub confirm: Option<ConfirmState>,
+    pub batch: BatchState,
+    pub tx: Sender<AppEvent>,
+    pub rx: Receiver<AppEvent>,
+    pub hit_regions: Vec<HitRegion>,
+    pub hover: Option<HitId>,
+    pub last_click: Option<(Instant, HitId)>,
+    pub pending_remote: HashSet<String>,
+    pub pending_refresh: usize,
+    pub refresh_toast: Option<(String, Color)>,
+    pub term_size: (u16, u16),
+    pub diff_seq: u64,
+    pub picker_seq: u64,
+    pub quit: bool,
+    pub toolbar_hidden: Vec<(String, String)>,
+    pub sort_button_x: u16,
+    pub more_button_x: u16,
+    pub toolbar_buttons: Vec<(String, String, Rect)>,
+    pub input_cursor_pos: Option<(u16, u16)>,
+    pub detail_repo_loaded_for: Option<String>,
+    pub scroll_drag: Option<ScrollArea>,
+    pub batch_selected: usize,
+    pub toolbar_hidden_prefix: String,
+}
+
+pub struct HelpLine {
+    pub kind: HelpLineKind,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpLineKind {
+    Normal,
+    Section,
+    Title,
+    Key,
+}
+
+pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+    vec![
+        (
+            "导航与选择",
+            vec![
+                ("↑ / ↓ 或 k / j", "移动光标（列表自动滚动）"),
+                ("PgUp / PgDn", "翻页移动 10 行"),
+                ("g / G 或 Home / End", "跳到顶部 / 底部"),
+                ("Space 或 v", "勾选当前仓库 / 当前目录整组"),
+                ("鼠标左键点击", "移动光标；点击 [ ] 勾选；双击快速勾选"),
+                ("鼠标右键仓库/目录行", "打开上下文菜单（不改变勾选/折叠，目录行作用于其下全部仓库）"),
+                ("Menu / Shift+F10 / m", "键盘打开当前行上下文菜单；菜单内 ↑↓/j/k、PgUp/PgDn、g/G、Enter、Esc"),
+                ("右键详情/Diff 变更文件", "文件级菜单：查看 Diff、暂存、取消暂存、放弃改动、复制路径"),
+                ("a / u", "全选当前可见仓库 / 清空选择"),
+                ("鼠标滚轮 / 拖动滚动条", "滚动列表（不移动光标）"),
+                ("工具栏按钮", "列表顶部单行自适应按钮；窄屏自动收进 [更多 ▾] 下拉菜单，排序按钮点击弹出下拉选择"),
+                ("D 或工具栏 [仅改动]", "切换仅显示有改动/错误的仓库（过滤、仅看目录时自动展开）"),
+                ("工具栏 [全折叠]/[全展开]", "合并为一个切换按钮；键盘仍支持 Z / X"),
+                ("输入框按钮", "输入框右侧 [确认 Enter] [取消/清除 Esc] 可点击提交或取消"),
+            ],
+        ),
+        (
+            "目录树与折叠",
+            vec![
+                ("← 或 h", "折叠当前目录 / 跳到父目录"),
+                ("→ 或 l", "展开当前目录 / 进入子项"),
+                ("z", "切换当前目录折叠状态"),
+                ("Z / X", "全部折叠 / 全部展开"),
+                ("点击 ▸/▾ 或双击目录", "切换折叠；过滤/仅改动/仅看目录时自动展开"),
+            ],
+        ),
+        (
+            "过滤（支持组合语法）",
+            vec![
+                ("/", "打开过滤输入框，输入实时生效"),
+                ("空格分隔多词", "多个关键词 AND 匹配（路径/分支/upstream/最近提交）"),
+                ("-关键词", "排除包含该关键词的仓库"),
+                ("@dirty / @clean", "有改动或错误 / 干净仓库"),
+                ("@ahead / @behind / @error", "领先 / 落后 / 读取失败"),
+                ("@staged / @unstaged / @untracked", "有暂存 / 未暂存 / 未跟踪改动"),
+                ("@selected", "只显示已勾选仓库"),
+                ("Esc", "清除过滤（过滤时目录自动展开）"),
+            ],
+        ),
+        (
+            "排序",
+            vec![
+                ("s", "路径 → 状态 → 改动数 → 落后 → 领先 → 最近提交 循环切换"),
+                ("S", "切换升序 / 降序"),
+                ("点击 [排序] 按钮", "弹出下拉菜单（↑↓ + Enter / 数字键 1-8 / 鼠标点击）"),
+                ("排序指示", "列表标题如 [改动数↓]"),
+            ],
+        ),
+        (
+            "查看 Diff",
+            vec![
+                ("d", "打开当前仓库 Diff；目录行打开首个有改动仓库"),
+                ("点击详情中的变更文件", "直接打开该文件 Diff"),
+                ("↑ / ↓ 或 k / j", "切换文件"),
+                ("PgUp / PgDn", "滚动 diff 内容"),
+                ("g / G", "滚动到顶部 / 底部"),
+                ("鼠标点击 / 滚轮 / 拖动", "点击文件切换；滚轮/拖动滚动 diff；右键文件菜单"),
+                ("Diff 工具栏", "← 返回、文件↑↓、上页/下页、顶部/底部，窄屏收进 [更多 ▾]"),
+                ("Esc / d / q", "返回列表"),
+            ],
+        ),
+        (
+            "批量操作与刷新",
+            vec![
+                ("Enter", "打开批量操作菜单"),
+                ("右键菜单 / 批量操作", "支持 Fetch/Pull/Push/Status/Log/Add/Unstage/Commit/Stash/Discard/Clean/Checkout/Branch/Reset…"),
+                ("切换分支 / 重置提交", "c / r 弹出选择器（本地分支或最近 10 条提交，可 [加载更多]/[刷新]/[手动输入]）"),
+                ("右键菜单操作", "目录行作用于目录下全部仓库；多选时右键已勾选行作用于全部已勾选仓库"),
+                ("f", "重新扫描全部仓库"),
+                ("r", "刷新当前仓库或目录下所有仓库的状态"),
+                ("?", "打开/关闭帮助"),
+                ("q 或 Ctrl+C", "退出（也可点工具栏 [退出]）"),
+                ("结果 / 帮助视图", "顶部自适应按钮：翻页/顶部/底部/返回，窄屏收进 [更多 ▾]"),
+            ],
+        ),
+    ]
+}
+
+impl App {
+    pub fn new(root: String, opts: DiscoverOptions, concurrency: usize) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let store = RepoStore::new(root.clone(), opts.clone());
+        let mut app = App {
+            store,
+            root,
+            opts,
+            concurrency,
+            mode: Mode::List,
+            rows: Vec::new(),
+            cursor: 0,
+            cursor_key: None,
+            list_scroll: 0,
+            list_view_h: 10,
+            list_max_scroll: 0,
+            diff_scroll: 0,
+            diff_view_h: 10,
+            diff_max_scroll: 0,
+            detail_files: Vec::new(),
+            detail_repo_abs: None,
+            help_scroll: 0,
+            help_view_h: 10,
+            help_max_scroll: 0,
+            help_wrapped: Vec::new(),
+            result_scroll: 0,
+            result_view_h: 10,
+            result_max_scroll: 0,
+            loading: true,
+            scanning: true,
+            load_done: 0,
+            load_total: 0,
+            busy: false,
+            status: (String::new(), theme::MUTED),
+            toast: None,
+            input: None,
+            menu: None,
+            picker: None,
+            diff: None,
+            result: None,
+            confirm: None,
+            batch: BatchState {
+                selected: 0,
+                scroll: 0,
+                view_h: 10,
+            },
+            tx,
+            rx,
+            hit_regions: Vec::new(),
+            hover: None,
+            last_click: None,
+            pending_remote: HashSet::new(),
+            pending_refresh: 0,
+            refresh_toast: None,
+            term_size: (120, 36),
+            diff_seq: 0,
+            picker_seq: 0,
+            quit: false,
+            toolbar_hidden: Vec::new(),
+            sort_button_x: 0,
+            more_button_x: 0,
+            toolbar_buttons: Vec::new(),
+            input_cursor_pos: None,
+            detail_repo_loaded_for: None,
+            scroll_drag: None,
+            batch_selected: 0,
+            toolbar_hidden_prefix: "toolbar".to_string(),
+        };
+        app.start_load(true);
+        app
+    }
+
+    pub fn start_load(&mut self, reset: bool) {
+        if reset {
+            let saved_selection = self.store.selection.clone();
+            self.store.set_repos(Vec::new());
+            self.store.selection = saved_selection;
+            self.cursor = 0;
+            self.cursor_key = None;
+            self.list_scroll = 0;
+            self.rebuild_rows();
+        }
+        self.scanning = true;
+        self.loading = true;
+        self.load_done = 0;
+        self.load_total = 0;
+        self.set_status("正在扫描仓库…", theme::YELLOW);
+        let root = self.root.clone();
+        let opts = self.opts.clone();
+        let concurrency = self.concurrency;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let (ltx, lrx) = mpsc::channel();
+            let _handle = spawn_load_repos(root, opts, concurrency, ltx);
+            while let Ok(msg) = lrx.recv() {
+                if tx.send(AppEvent::Load(msg)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    pub fn set_status(&mut self, msg: &str, color: Color) {
+        self.status = (msg.to_string(), color);
+    }
+
+    pub fn show_toast(&mut self, msg: &str, color: Color) {
+        self.status = (msg.to_string(), color);
+        self.toast = Some(ToastState {
+            message: msg.to_string(),
+            color,
+            expires_at: Instant::now() + Duration::from_millis(2400),
+        });
+    }
+
+    pub fn current_row(&self) -> Option<ListRow> {
+        self.rows.get(self.cursor).cloned()
+    }
+
+    pub fn rebuild_rows(&mut self) {
+        let prev_key = self
+            .cursor_key
+            .clone()
+            .or_else(|| self.rows.get(self.cursor).map(|r| r.key().to_string()));
+        let prev_row = self.rows.get(self.cursor).cloned();
+        self.rows = self.store.build_rows();
+        if self.rows.is_empty() {
+            self.cursor = 0;
+            self.cursor_key = None;
+            self.list_scroll = 0;
+            return;
+        }
+        let mut new_cursor = None;
+        if let Some(key) = &prev_key {
+            if let Some(pos) = self.rows.iter().position(|r| r.key() == key) {
+                new_cursor = Some(pos);
+            }
+        }
+        if new_cursor.is_none() {
+            if let Some(prev) = &prev_row {
+                if let Some(key) = self.store.fallback_key(prev, &self.rows) {
+                    new_cursor = self.rows.iter().position(|r| r.key() == key);
+                }
+            }
+        }
+        self.cursor = new_cursor.unwrap_or_else(|| self.cursor.min(self.rows.len() - 1));
+        self.cursor_key = self.rows.get(self.cursor).map(|r| r.key().to_string());
+        self.ensure_cursor_visible();
+    }
+
+    pub fn ensure_cursor_visible(&mut self) {
+        let h = self.list_view_h.max(1);
+        if self.cursor < self.list_scroll {
+            self.list_scroll = self.cursor;
+        } else if self.cursor >= self.list_scroll + h {
+            self.list_scroll = self.cursor + 1 - h;
+        }
+        let max_scroll = self.rows.len().saturating_sub(h);
+        if self.list_scroll > max_scroll {
+            self.list_scroll = max_scroll;
+        }
+    }
+
+    pub fn move_cursor_to(&mut self, idx: usize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        self.cursor = idx.min(self.rows.len() - 1);
+        self.cursor_key = self.rows.get(self.cursor).map(|r| r.key().to_string());
+        self.ensure_cursor_visible();
+    }
+
+    pub fn move_cursor_by(&mut self, delta: isize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let next = (self.cursor as isize + delta).max(0) as usize;
+        self.move_cursor_to(next.min(self.rows.len() - 1));
+    }
+
+    fn toggle_collapse_dir(&mut self, dir: &str) {
+        if self.store.filter_active() {
+            self.show_toast("过滤/仅改动/仅看目录模式下自动展开", theme::MUTED);
+            return;
+        }
+        self.store.toggle_collapse(dir);
+        self.rebuild_rows();
+    }
+
+    fn toggle_collapse_current(&mut self) {
+        let Some(row) = self.current_row() else { return };
+        match row {
+            ListRow::Dir { dir, .. } => self.toggle_collapse_dir(&dir),
+            ListRow::Repo { repo, .. } => {
+                if let Some(parent) = RepoStore::parent_dir_of_path(&repo.path) {
+                    self.toggle_collapse_dir(&parent);
+                }
+            }
+        }
+    }
+
+    fn collapse_or_parent(&mut self) {
+        let Some(row) = self.current_row() else { return };
+        match &row {
+            ListRow::Dir { dir, collapsed, .. } => {
+                if !*collapsed {
+                    self.toggle_collapse_dir(&dir.clone());
+                } else if let Some(parent) = RepoStore::parent_dir_of_path(dir) {
+                    self.move_to_dir(&parent);
+                }
+            }
+            ListRow::Repo { repo, .. } => {
+                if let Some(parent) = RepoStore::parent_dir_of_path(&repo.path) {
+                    self.move_to_dir(&parent);
+                }
+            }
+        }
+    }
+
+    fn move_to_dir(&mut self, dir: &str) {
+        let key = format!("dir:{}", dir);
+        if let Some(pos) = self.rows.iter().position(|r| r.key() == key) {
+            self.move_cursor_to(pos);
+        }
+    }
+
+    fn expand_or_enter(&mut self) {
+        let Some(row) = self.current_row() else { return };
+        match row {
+            ListRow::Dir { dir, collapsed, .. } => {
+                if collapsed {
+                    self.toggle_collapse_dir(&dir);
+                } else if self
+                    .rows
+                    .get(self.cursor + 1)
+                    .map(|r| r.depth() > 0)
+                    .unwrap_or(false)
+                {
+                    self.move_cursor_by(1);
+                }
+            }
+            ListRow::Repo { .. } => {}
+        }
+    }
+
+    fn toggle_selection_current(&mut self) {
+        let Some(row) = self.current_row() else { return };
+        match row {
+            ListRow::Repo { repo, .. } => {
+                self.store.toggle_select(&repo.abs_path);
+            }
+            ListRow::Dir { repos, .. } => {
+                self.store.toggle_group(&repos);
+            }
+        }
+        self.rebuild_rows();
+    }
+
+    fn clear_filter_or_selection(&mut self) {
+        if self.store.dir_scope.is_some() {
+            self.store.dir_scope = None;
+            self.rebuild_rows();
+            self.show_toast("已清除仅看目录", theme::MUTED);
+        } else if self.store.has_filter() {
+            self.store.set_filter("");
+            self.rebuild_rows();
+            self.show_toast("已清除过滤", theme::MUTED);
+        } else if !self.store.selection.is_empty() {
+            self.store.clear_selection();
+            self.rebuild_rows();
+            self.show_toast("已清空选择", theme::MUTED);
+        }
+    }
+
+    fn cycle_sort(&mut self) {
+        let sort = self.store.cycle_sort();
+        self.rebuild_rows();
+        self.set_status(&format!("排序：{}", sort.label()), theme::ACCENT);
+    }
+
+    fn toggle_sort_dir(&mut self) {
+        let sort = self.store.toggle_sort_dir();
+        self.rebuild_rows();
+        self.set_status(&format!("排序：{}", sort.label()), theme::ACCENT);
+    }
+
+    fn toggle_dirty_only(&mut self) {
+        let on = self.store.toggle_dirty_only();
+        self.rebuild_rows();
+        self.show_toast(
+            if on { "仅显示有改动/错误的仓库" } else { "已显示全部仓库" },
+            theme::ACCENT,
+        );
+    }
+
+    fn toggle_collapse_all(&mut self) {
+        if self.store.filter_active() {
+            self.show_toast("过滤/仅改动/仅看目录模式下自动展开", theme::MUTED);
+            return;
+        }
+        if self.store.collapsed_count() > 0 {
+            self.store.expand_all();
+            self.rebuild_rows();
+            self.set_status("已全部展开", theme::MUTED);
+        } else {
+            self.store.collapse_all();
+            self.rebuild_rows();
+            self.set_status("已全部折叠", theme::MUTED);
+        }
+    }
+
+    pub fn toolbar_buttons_list(&self) -> Vec<(String, String, bool, bool)> {
+        let mut list = vec![
+            ("filter".to_string(), "过滤 /".to_string(), false, false),
+            (
+                "sort".to_string(),
+                format!("排序 {} ▾", self.store.sort.label()),
+                self.menu.as_ref().map(|m| m.kind == MenuKind::Sort).unwrap_or(false),
+                false,
+            ),
+            (
+                "dirty".to_string(),
+                "仅改动 D".to_string(),
+                self.store.dirty_only,
+                false,
+            ),
+            ("select_all".to_string(), "全选 a".to_string(), false, false),
+            (
+                "clear".to_string(),
+                if self.store.has_filter() || self.store.dir_scope.is_some() {
+                    "清过滤 Esc".to_string()
+                } else if !self.store.selection.is_empty() {
+                    "清选择 Esc".to_string()
+                } else {
+                    "清除 Esc".to_string()
+                },
+                false,
+                false,
+            ),
+            ("refresh".to_string(), "刷新 r".to_string(), false, false),
+            ("rescan".to_string(), "重扫 f".to_string(), false, false),
+            (
+                "fold_all".to_string(),
+                if self.store.collapsed_count() > 0 {
+                    "全展开 X".to_string()
+                } else {
+                    "全折叠 Z".to_string()
+                },
+                false,
+                false,
+            ),
+            ("diff".to_string(), "Diff d".to_string(), false, false),
+            ("batch".to_string(), "批量 Enter".to_string(), false, false),
+            ("help".to_string(), "帮助 ?".to_string(), false, false),
+        ];
+        list.retain(|_| true);
+        list
+    }
+
+    pub fn dispatch_toolbar(&mut self, key: &str) {
+        if self.busy {
+            return;
+        }
+        match key {
+            "filter" => self.open_filter_input(),
+            "sort" => self.open_sort_popup(),
+            "dirty" => self.toggle_dirty_only(),
+            "select_all" => {
+                self.store.select_all();
+                self.rebuild_rows();
+                let n = self.store.selection.len();
+                self.set_status(&format!("已全选 {} 个可见仓库", n), theme::ACCENT);
+            }
+            "clear" => self.clear_filter_or_selection(),
+            "refresh" => self.refresh_current_row(),
+            "rescan" => self.start_load(true),
+            "fold_all" => self.toggle_collapse_all(),
+            "diff" => self.enter_diff(None),
+            "batch" => self.open_batch_menu(),
+            "help" => self.open_help(),
+            "quit" => self.quit = true,
+            "sort_dir" => self.toggle_sort_dir(),
+            _ => {}
+        }
+    }
+
+    fn open_filter_input(&mut self) {
+        self.input = Some(InputState {
+            purpose: InputPurpose::Filter,
+            label: "过滤".to_string(),
+            placeholder: "多词 AND · -词排除 · @dirty/@behind/@selected 等".to_string(),
+            value: self.store.filter.clone(),
+            cursor: self.store.filter.chars().count(),
+            error: None,
+            validate: None,
+        });
+        self.toast = None;
+        self.hover = None;
+    }
+
+    fn open_prompt(
+        &mut self,
+        action_id: ActionId,
+        targets: Vec<RepoInfo>,
+        skip_unavailable: bool,
+        return_mode: Mode,
+    ) {
+        let Some(def) = find_action(action_id) else { return };
+        let Some(spec) = def.prompt else { return };
+        self.input = Some(InputState {
+            purpose: InputPurpose::Prompt {
+                action: action_id,
+                targets,
+                skip_unavailable,
+                return_mode,
+            },
+            label: spec.label.to_string(),
+            placeholder: spec.placeholder.to_string(),
+            value: String::new(),
+            cursor: 0,
+            error: None,
+            validate: Some(spec.validate),
+        });
+        self.toast = None;
+        self.hover = None;
+    }
+
+    fn submit_input(&mut self) {
+        let Some(input) = self.input.clone() else { return };
+        match &input.purpose {
+            InputPurpose::Filter => {
+                self.input = None;
+                self.store.set_filter(&input.value);
+                self.rebuild_rows();
+                let n = self.rows.iter().filter(|r| matches!(r, ListRow::Repo { .. })).count();
+                if input.value.trim().is_empty() {
+                    self.set_status("已清除过滤", theme::MUTED);
+                } else {
+                    self.set_status(&format!("过滤: {} → {} 个仓库", input.value.trim(), n), theme::ACCENT);
+                }
+            }
+            InputPurpose::Prompt {
+                action,
+                targets,
+                skip_unavailable,
+                return_mode,
+            } => {
+                let action = *action;
+                let targets = targets.clone();
+                let skip = *skip_unavailable;
+                let return_mode = *return_mode;
+                let raw = input.value.trim().to_string();
+                let arg = if action == ActionId::ResetHard && raw.is_empty() {
+                    "HEAD".to_string()
+                } else {
+                    raw.clone()
+                };
+                if raw.is_empty() && action != ActionId::ResetHard {
+                    self.set_input_error("请输入内容（Esc 取消）");
+                    return;
+                }
+                if let Some(validate) = input.validate {
+                    if let Some(err) = validate(&raw) {
+                        self.set_input_error(&format!("{}（Esc 取消）", err));
+                        return;
+                    }
+                }
+                if let Some(err) = validate_action_arg(action, &arg) {
+                    self.set_input_error(&format!("{}（Esc 取消）", err));
+                    return;
+                }
+                self.input = None;
+                if let Some(def) = find_action(action) {
+                    if def.destructive {
+                        self.open_confirm(action, arg, targets, skip);
+                    } else {
+                        self.mode = return_mode;
+                        self.execute_batch(action, &arg, targets, skip);
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_input_error(&mut self, err: &str) {
+        if let Some(input) = self.input.as_mut() {
+            input.error = Some(err.to_string());
+        }
+        self.set_status(err, theme::RED);
+    }
+
+    fn cancel_input(&mut self) {
+        let Some(input) = self.input.take() else { return };
+        match input.purpose {
+            InputPurpose::Filter => {
+                self.store.set_filter("");
+                self.rebuild_rows();
+                self.set_status("已清除过滤", theme::MUTED);
+            }
+            InputPurpose::Prompt { return_mode, .. } => {
+                self.mode = return_mode;
+                self.show_toast("已取消", theme::MUTED);
+            }
+        }
+    }
+
+    fn open_sort_popup(&mut self) {
+        let mut entries = Vec::new();
+        let fields = SortField::ALL;
+        for (i, field) in fields.iter().enumerate() {
+            let active = *field == self.store.sort.field;
+            entries.push(MenuEntry::item(
+                &format!("{}. {}", i + 1, field.label()),
+                if active { "当前字段" } else { "" },
+                MenuAction::SortField(*field),
+                true,
+                false,
+                active,
+            ));
+        }
+        entries.push(MenuEntry::item(
+            "7. 升序 ↑",
+            if !self.store.sort.desc { "当前" } else { "" },
+            MenuAction::SortDir(false),
+            true,
+            false,
+            !self.store.sort.desc,
+        ));
+        entries.push(MenuEntry::item(
+            "8. 降序 ↓",
+            if self.store.sort.desc { "当前" } else { "" },
+            MenuAction::SortDir(true),
+            true,
+            false,
+            self.store.sort.desc,
+        ));
+        let selected = fields
+            .iter()
+            .position(|f| *f == self.store.sort.field)
+            .unwrap_or(0);
+        let x = self.sort_button_x;
+        self.menu = Some(MenuState {
+            kind: MenuKind::Sort,
+            title: "排序方式".to_string(),
+            summary: String::new(),
+            entries,
+            selected,
+            scroll: 0,
+            x,
+            y: 2,
+            box_rect: Rect::default(),
+            visible_rows: 8,
+            ctx: None,
+            pointer_x: x,
+            pointer_y: 2,
+        });
+    }
+
+    fn open_overflow_popup(&mut self) {
+        let hidden = self.toolbar_hidden.clone();
+        if hidden.is_empty() {
+            return;
+        }
+        let prefix = self.toolbar_hidden_prefix.clone();
+        let title = match prefix.as_str() {
+            "diff" => "Diff 操作",
+            "result" => "结果操作",
+            "help" => "帮助操作",
+            _ => "更多操作",
+        };
+        let entries: Vec<MenuEntry> = hidden
+            .iter()
+            .map(|(key, label)| {
+                let full = if prefix == "toolbar" {
+                    format!("toolbar:{}", key)
+                } else {
+                    format!("{}:{}", prefix, key)
+                };
+                MenuEntry::item(
+                    label,
+                    "",
+                    MenuAction::Toolbar(full),
+                    true,
+                    key == "quit",
+                    false,
+                )
+            })
+            .collect();
+        let x = self.more_button_x;
+        self.menu = Some(MenuState {
+            kind: MenuKind::Overflow,
+            title: title.to_string(),
+            summary: String::new(),
+            entries,
+            selected: 0,
+            scroll: 0,
+            x,
+            y: 2,
+            box_rect: Rect::default(),
+            visible_rows: 8,
+            ctx: None,
+            pointer_x: x,
+            pointer_y: 2,
+        });
+    }
+
+    fn menu_move(&mut self, delta: isize) {
+        let Some(menu) = self.menu.as_mut() else { return };
+        let selectable: Vec<usize> = menu
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.is_selectable())
+            .map(|(i, _)| i)
+            .collect();
+        if selectable.is_empty() {
+            return;
+        }
+        let cur_pos = selectable
+            .iter()
+            .position(|i| *i == menu.selected)
+            .unwrap_or(0) as isize;
+        let next = (cur_pos + delta).clamp(0, selectable.len() as isize - 1) as usize;
+        menu.selected = selectable[next];
+        let visible = menu.visible_rows.max(1);
+        if menu.selected < menu.scroll {
+            menu.scroll = menu.selected;
+        } else if menu.selected >= menu.scroll + visible {
+            menu.scroll = menu.selected + 1 - visible;
+        }
+    }
+
+    fn menu_edge(&mut self, last: bool) {
+        let Some(menu) = self.menu.as_mut() else { return };
+        let selectable: Vec<usize> = menu
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.is_selectable())
+            .map(|(i, _)| i)
+            .collect();
+        if let Some(i) = if last { selectable.last() } else { selectable.first() } {
+            menu.selected = *i;
+            let visible = menu.visible_rows.max(1);
+            if menu.selected < menu.scroll {
+                menu.scroll = menu.selected;
+            } else if menu.selected >= menu.scroll + visible {
+                menu.scroll = menu.selected + 1 - visible;
+            }
+        }
+    }
+
+    fn menu_confirm(&mut self) {
+        let Some(menu) = self.menu.as_ref() else { return };
+        let Some(entry) = menu.entries.get(menu.selected).cloned() else { return };
+        if !entry.enabled || !matches!(entry.kind, EntryKind::Item) {
+            return;
+        }
+        let action = entry.action.clone();
+        let kind = menu.kind;
+        let ctx = menu.ctx.clone();
+        if kind == MenuKind::Context {
+            // 右键菜单执行后关闭
+            self.menu = None;
+        } else {
+            self.menu = None;
+        }
+        self.execute_menu_action(action, ctx);
+    }
+
+    fn execute_menu_action(&mut self, action: MenuAction, ctx: Option<ContextTarget>) {
+        match action {
+            MenuAction::None => {}
+            MenuAction::Toolbar(key) => {
+                if let Some(rest) = key.strip_prefix("diff:") {
+                    self.dispatch_diff_button(rest);
+                } else if let Some(rest) = key.strip_prefix("result:") {
+                    self.dispatch_result_button(rest);
+                } else if let Some(rest) = key.strip_prefix("help:") {
+                    self.dispatch_help_button(rest);
+                } else if let Some(rest) = key.strip_prefix("toolbar:") {
+                    self.dispatch_toolbar(rest);
+                } else {
+                    self.dispatch_toolbar(&key);
+                }
+            }
+            MenuAction::SortField(field) => {
+                self.store.set_sort(field, None);
+                self.rebuild_rows();
+                self.set_status(&format!("排序：{}", self.store.sort.label()), theme::ACCENT);
+            }
+            MenuAction::SortDir(desc) => {
+                self.store.set_sort(self.store.sort.field, Some(desc));
+                self.rebuild_rows();
+                self.set_status(&format!("排序：{}", self.store.sort.label()), theme::ACCENT);
+            }
+            MenuAction::ContextGit(action_id) => {
+                if let Some(ctx) = ctx {
+                    let targets = ctx.targets();
+                    self.execute_action_flow(action_id, targets, true);
+                }
+            }
+            MenuAction::ContextOpenDiff => {
+                if let Some(ctx) = ctx {
+                    match ctx {
+                        ContextTarget::Repo { targets, .. } => {
+                            if let Some(repo) = targets
+                                .iter()
+                                .find(|r| !r.changes.is_empty())
+                                .cloned()
+                            {
+                                self.enter_diff_for(&repo.abs_path, None);
+                            } else if let Some(repo) = targets.first() {
+                                self.enter_diff_for(&repo.abs_path, None);
+                            }
+                        }
+                        ContextTarget::Dir { repos, .. } => {
+                            if let Some(repo) = repos.iter().find(|r| !r.changes.is_empty()).cloned() {
+                                self.enter_diff_for(&repo.abs_path, None);
+                            } else if let Some(repo) = repos.first() {
+                                self.enter_diff_for(&repo.abs_path, None);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            MenuAction::ContextRefresh => {
+                if let Some(ctx) = ctx {
+                    self.refresh_targets(ctx.targets());
+                }
+            }
+            MenuAction::ContextCopyRel => {
+                if let Some(ctx) = ctx {
+                    let text = match &ctx {
+                        ContextTarget::Repo { targets, .. } => targets
+                            .iter()
+                            .map(|r| r.path.clone())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        ContextTarget::Dir { dir, .. } => dir.clone(),
+                        ContextTarget::File { file, .. } => file.path.clone(),
+                    };
+                    self.copy_with_toast(&text, "相对路径");
+                }
+            }
+            MenuAction::ContextCopyAbs => {
+                if let Some(ctx) = ctx {
+                    let text = match &ctx {
+                        ContextTarget::Repo { targets, .. } => targets
+                            .iter()
+                            .map(|r| r.abs_path.clone())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        ContextTarget::Dir { dir, .. } => format!("{}/{}", self.root, dir),
+                        ContextTarget::File { repo_abs, file, .. } => {
+                            format!("{}/{}", repo_abs, file.path)
+                        }
+                    };
+                    self.copy_with_toast(&text, "绝对路径");
+                }
+            }
+            MenuAction::ContextCopyRemote => {
+                if let Some(ctx) = ctx {
+                    let targets = ctx.targets();
+                    let urls: Vec<String> = targets
+                        .iter()
+                        .filter_map(|r| {
+                            let r2 = crate::actions::has_remote(r);
+                            if r.remote_loaded && r2 {
+                                Some(r.remote.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if urls.is_empty() {
+                        self.show_toast("没有可复制的远端地址", theme::MUTED);
+                    } else {
+                        self.copy_with_toast(&urls.join("\n"), "远端地址");
+                    }
+                }
+            }
+            MenuAction::DirToggleCollapse(dir) => {
+                self.toggle_collapse_dir(&dir);
+            }
+            MenuAction::DirOnly(dir) => {
+                self.store.dir_scope = Some(dir.clone());
+                self.rebuild_rows();
+                self.show_toast(&format!("仅看目录：{}", dir), theme::ACCENT);
+            }
+            MenuAction::DirSelect { dir, select } => {
+                let repos: Vec<RepoInfo> = self
+                    .store
+                    .repos
+                    .iter()
+                    .filter(|r| r.path == dir || r.path.starts_with(&format!("{}/", dir)))
+                    .cloned()
+                    .collect();
+                for repo in repos {
+                    if select {
+                        self.store.selection.insert(repo.abs_path);
+                    } else {
+                        self.store.selection.remove(&repo.abs_path);
+                    }
+                }
+                self.rebuild_rows();
+                self.set_status(
+                    if select { "已全选目录下仓库" } else { "已取消选择目录" },
+                    theme::ACCENT,
+                );
+            }
+            MenuAction::DirCopy { dir, abs } => {
+                let text = if abs {
+                    format!("{}/{}", self.root, dir)
+                } else {
+                    dir.clone()
+                };
+                self.copy_with_toast(&text, "目录路径");
+            }
+            MenuAction::FileOpenDiff => {
+                if let Some(ContextTarget::File {
+                    repo_path,
+                    repo_abs,
+                    file,
+                    from_diff,
+                    ..
+                }) = ctx
+                {
+                    let _ = repo_path;
+                    if from_diff && self.mode == Mode::Diff {
+                        self.select_diff_file_by_path(&file.path);
+                    } else {
+                        self.enter_diff_for(&repo_abs, Some(&file.path));
+                    }
+                }
+            }
+            MenuAction::FileAction(action_id) => {
+                if let Some(ContextTarget::File {
+                    repo, file, ..
+                }) = ctx
+                {
+                    let Some(def) = find_action(action_id) else { return };
+                    if def.destructive {
+                        self.open_confirm(action_id, file.path.clone(), vec![repo], false);
+                    } else {
+                        self.execute_batch(action_id, &file.path, vec![repo], false);
+                    }
+                }
+            }
+            MenuAction::FileCopy { abs } => {
+                if let Some(ContextTarget::File {
+                    repo_abs, file, ..
+                }) = ctx
+                {
+                    let text = if abs {
+                        format!("{}/{}", repo_abs, file.path)
+                    } else {
+                        file.path.clone()
+                    };
+                    self.copy_with_toast(&text, if abs { "绝对路径" } else { "相对路径" });
+                }
+            }
+        }
+    }
+
+    fn copy_with_toast(&mut self, text: &str, label: &str) {
+        match copy_text(text) {
+            Ok(method) => {
+                let msg = format!("已复制{}（{}）", label, method);
+                self.show_toast(&msg, theme::GREEN);
+            }
+            Err(e) => self.show_toast(&format!("复制失败：{}", e), theme::RED),
+        }
+    }
+
+    fn open_batch_menu(&mut self) {
+        if self.rows.is_empty() {
+            self.show_toast("没有可操作的仓库", theme::MUTED);
+            return;
+        }
+        self.mode = Mode::Batch;
+        self.batch.selected = 0;
+        self.batch.scroll = 0;
+        self.hover = None;
+    }
+
+    fn open_help(&mut self) {
+        self.mode = Mode::Help;
+        self.help_scroll = 0;
+        self.help_view_h = 10;
+        self.hover = None;
+    }
+
+    fn open_confirm(&mut self, action: ActionId, arg: String, targets: Vec<RepoInfo>, skip_unavailable: bool) {
+        self.confirm = Some(ConfirmState {
+            action,
+            arg,
+            targets,
+            skip_unavailable,
+        });
+        self.mode = Mode::Confirm;
+        self.hover = None;
+    }
+
+    fn confirm_yes(&mut self) {
+        let Some(confirm) = self.confirm.take() else { return };
+        self.mode = Mode::List;
+        self.execute_batch(confirm.action, &confirm.arg, confirm.targets, confirm.skip_unavailable);
+    }
+
+    fn confirm_no(&mut self) {
+        self.confirm = None;
+        self.mode = Mode::List;
+        self.show_toast("已取消", theme::MUTED);
+    }
+
+    fn execute_action_flow(&mut self, action_id: ActionId, targets: Vec<RepoInfo>, skip_unavailable: bool) {
+        if targets.is_empty() {
+            self.show_toast("没有可操作的仓库", theme::MUTED);
+            return;
+        }
+        match action_id {
+            ActionId::Checkout => self.open_picker(PickerKind::Branch, action_id, targets, skip_unavailable),
+            ActionId::ResetHard => self.open_picker(PickerKind::Commit, action_id, targets, skip_unavailable),
+            ActionId::Commit | ActionId::Branch => {
+                let return_mode = if self.mode == Mode::Batch { Mode::Batch } else { Mode::List };
+                self.open_prompt(action_id, targets, skip_unavailable, return_mode);
+            }
+            ActionId::Discard | ActionId::Clean => {
+                self.open_confirm(action_id, String::new(), targets, skip_unavailable);
+            }
+            _ => self.execute_batch(action_id, "", targets, skip_unavailable),
+        }
+    }
+
+    fn trigger_batch_action(&mut self, def: ActionDef) {
+        let targets = self.store.targets_for(self.current_row().as_ref());
+        if targets.is_empty() {
+            self.show_toast("没有可操作的仓库", theme::MUTED);
+            return;
+        }
+        let applicable = targets
+            .iter()
+            .filter(|r| unavailable_reason(def.id, r).is_none())
+            .count();
+        if applicable == 0 {
+            let reason = unavailable_reason(def.id, &targets[0])
+                .unwrap_or_else(|| "无适用仓库".to_string());
+            let msg = format!("{} 不可用：{}", def.title, reason);
+            self.show_toast(&msg, theme::MUTED);
+            return;
+        }
+        self.execute_action_flow(def.id, targets, true);
+    }
+
+    fn execute_batch(&mut self, action_id: ActionId, arg: &str, targets: Vec<RepoInfo>, skip_unavailable: bool) {
+        let Some(def) = find_action(action_id) else { return };
+        let total = targets.len();
+        if total == 0 {
+            return;
+        }
+        let title = if arg.is_empty() {
+            def.title.to_string()
+        } else {
+            format!("{} {}", def.title, arg)
+        };
+        self.result = Some(ResultState {
+            action: action_id,
+            title: title.clone(),
+            results: Vec::new(),
+            total,
+            done: 0,
+            executing: true,
+            scroll: 0,
+            view_h: 10,
+            max_scroll: 0,
+        });
+        self.mode = Mode::Result;
+        self.busy = true;
+        self.result_scroll = 0;
+        self.hover = None;
+        self.set_status(&format!("正在执行 {}（0/{}）…", def.title, total), theme::YELLOW);
+        let tx = self.tx.clone();
+        let arg_owned = arg.to_string();
+        std::thread::spawn(move || {
+            let skip_fn = |repo: &RepoInfo| -> Option<String> {
+                if skip_unavailable {
+                    unavailable_reason(action_id, repo)
+                } else {
+                    None
+                }
+            };
+            let progress_tx = tx.clone();
+            let progress = move |done: usize, total: usize| {
+                let _ = progress_tx.send(AppEvent::BatchProgress { done, total });
+            };
+            let results = crate::actions::run_batch(
+                &targets,
+                &def,
+                &arg_owned,
+                if skip_unavailable { Some(&skip_fn) } else { None },
+                Some(&progress),
+            );
+            let _ = tx.send(AppEvent::BatchDone { results });
+        });
+    }
+
+    fn spawn_refresh(&mut self, targets: Vec<RepoInfo>, toast: Option<(String, Color)>) {
+        if targets.is_empty() {
+            return;
+        }
+        let root = self.root.clone();
+        let tx = self.tx.clone();
+        let count = targets.len();
+        self.pending_refresh += 1;
+        if let Some(t) = toast {
+            self.refresh_toast = Some(t);
+        }
+        std::thread::spawn(move || {
+            for repo in targets {
+                let fresh = read_repo_status(&root, &repo.abs_path);
+                let _ = tx.send(AppEvent::RepoRefreshed(fresh));
+            }
+            let _ = tx.send(AppEvent::RefreshComplete { count });
+        });
+    }
+
+    fn refresh_targets(&mut self, targets: Vec<RepoInfo>) {
+        if targets.is_empty() {
+            self.show_toast("没有可刷新的仓库", theme::MUTED);
+            return;
+        }
+        self.set_status(&format!("正在刷新 {} 个仓库…", targets.len()), theme::YELLOW);
+        let n = targets.len();
+        self.spawn_refresh(
+            targets,
+            Some((format!("已刷新 {} 个仓库", n), theme::GREEN)),
+        );
+    }
+
+    fn refresh_current_row(&mut self) {
+        let targets = self.store.targets_for(self.current_row().as_ref());
+        self.refresh_targets(targets);
+    }
+
+    // ---------- 右键菜单 ----------
+
+    fn open_repo_context(&mut self, row_idx: usize, x: u16, y: u16) {
+        let Some(ListRow::Repo { repo, .. }) = self.rows.get(row_idx).cloned() else { return };
+        let targets = if self.store.selection.len() > 1
+            && self.store.selection.contains(&repo.abs_path)
+        {
+            self.store
+                .repos
+                .iter()
+                .filter(|r| self.store.selection.contains(&r.abs_path))
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            vec![repo.clone()]
+        };
+        self.ensure_remotes_for(&targets);
+        let summary = if targets.len() > 1 {
+            format!("已勾选 {} 个仓库", targets.len())
+        } else {
+            format!("目标：{}", repo.path)
+        };
+        let ctx = ContextTarget::Repo {
+            targets: targets.clone(),
+            summary: summary.clone(),
+            single: targets.len() == 1,
+        };
+        let entries = self.build_repo_context_entries(&targets);
+        self.open_context_menu(ctx, entries, "仓库操作", x, y);
+    }
+
+    fn open_dir_context(&mut self, row_idx: usize, x: u16, y: u16) {
+        let Some(ListRow::Dir {
+            dir, repos, label, ..
+        }) = self.rows.get(row_idx).cloned()
+        else {
+            return;
+        };
+        let _ = label;
+        self.ensure_remotes_for(&repos);
+        let dirty = repos.iter().filter(|r| r.is_dirty_or_error()).count();
+        let summary = format!("目录 {}（{} 个仓库，{} 个有改动）", dir, repos.len(), dirty);
+        let ctx = ContextTarget::Dir {
+            dir: dir.clone(),
+            repos: repos.clone(),
+            summary: summary.clone(),
+        };
+        let entries = self.build_dir_context_entries(&dir, &repos);
+        self.open_context_menu(ctx, entries, "目录操作", x, y);
+    }
+
+    fn open_file_context(
+        &mut self,
+        repo: RepoInfo,
+        file: ChangedFile,
+        from_diff: bool,
+        x: u16,
+        y: u16,
+    ) {
+        let display_path = if repo.path == "." {
+            file.path.clone()
+        } else {
+            format!("{}/{}", repo.path, file.path)
+        };
+        let ctx = ContextTarget::File {
+            repo_path: repo.path.clone(),
+            repo_abs: repo.abs_path.clone(),
+            repo: repo.clone(),
+            file: file.clone(),
+            display_path: display_path.clone(),
+            from_diff,
+        };
+        let entries = self.build_file_context_entries(&file);
+        self.open_context_menu(ctx, entries, "文件操作", x, y);
+    }
+
+    fn open_context_menu(
+        &mut self,
+        ctx: ContextTarget,
+        entries: Vec<MenuEntry>,
+        title: &str,
+        x: u16,
+        y: u16,
+    ) {
+        let summary = ctx.summary();
+        let selected = entries
+            .iter()
+            .position(|e| e.is_selectable())
+            .unwrap_or(0);
+        self.menu = Some(MenuState {
+            kind: MenuKind::Context,
+            title: title.to_string(),
+            summary,
+            entries,
+            selected,
+            scroll: 0,
+            x,
+            y,
+            box_rect: Rect::default(),
+            visible_rows: 12,
+            ctx: Some(ctx),
+            pointer_x: x,
+            pointer_y: y,
+        });
+        self.hover = None;
+    }
+
+    fn ensure_remotes_for(&mut self, targets: &[RepoInfo]) {
+        for repo in targets {
+            if repo.remote_loaded || self.pending_remote.contains(&repo.abs_path) {
+                continue;
+            }
+            self.pending_remote.insert(repo.abs_path.clone());
+            let abs = repo.abs_path.clone();
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let remote = load_remote_for(&abs);
+                let _ = tx.send(AppEvent::RemoteLoaded {
+                    abs_path: abs,
+                    remote,
+                });
+            });
+        }
+    }
+
+    fn action_availability(&self, action: ActionId, targets: &[RepoInfo]) -> (bool, String, String) {
+        let mut applicable = 0usize;
+        let mut reasons: Vec<String> = Vec::new();
+        for repo in targets {
+            match unavailable_reason(action, repo) {
+                None => applicable += 1,
+                Some(r) => {
+                    if !reasons.contains(&r) {
+                        reasons.push(r);
+                    }
+                }
+            }
+        }
+        if applicable == 0 {
+            let reason = if reasons.len() == 1 {
+                reasons[0].clone()
+            } else if reasons.len() > 1 {
+                let first: Vec<String> = reasons.iter().take(2).cloned().collect();
+                format!("无适用仓库（{}）", first.join("/"))
+            } else {
+                "不可用".to_string()
+            };
+            return (false, reason, String::new());
+        }
+        let hint = if applicable < targets.len() {
+            format!("{}/{}", applicable, targets.len())
+        } else {
+            String::new()
+        };
+        (true, String::new(), hint)
+    }
+
+    fn git_context_entries(&self, targets: &[RepoInfo]) -> Vec<MenuEntry> {
+        let mut entries = Vec::new();
+        let groups: [(&str, &[ActionId]); 3] = [
+            (
+                "同步",
+                &[
+                    ActionId::Fetch,
+                    ActionId::Pull,
+                    ActionId::Push,
+                    ActionId::Status,
+                    ActionId::Log,
+                ],
+            ),
+            (
+                "工作区",
+                &[
+                    ActionId::AddAll,
+                    ActionId::UnstageAll,
+                    ActionId::Commit,
+                    ActionId::Stash,
+                    ActionId::StashPop,
+                    ActionId::Discard,
+                    ActionId::Clean,
+                ],
+            ),
+            (
+                "分支与重置",
+                &[
+                    ActionId::Checkout,
+                    ActionId::Branch,
+                    ActionId::ResetHard,
+                ],
+            ),
+        ];
+        for (group, ids) in groups {
+            entries.push(MenuEntry::header(group));
+            for id in ids {
+                let Some(def) = find_action(*id) else { continue };
+                let (enabled, reason, hint) = self.action_availability(*id, targets);
+                let label = match id {
+                    ActionId::Fetch => "获取 Fetch".to_string(),
+                    ActionId::Pull => "拉取 Pull".to_string(),
+                    ActionId::Push => "推送 Push".to_string(),
+                    ActionId::Status => "查看状态 Status".to_string(),
+                    ActionId::Log => "查看最近提交 Log".to_string(),
+                    ActionId::AddAll => "暂存全部 Add -A".to_string(),
+                    ActionId::UnstageAll => "取消暂存 Unstage".to_string(),
+                    ActionId::Commit => "提交… Commit".to_string(),
+                    ActionId::Stash => "贮藏 Stash push -u".to_string(),
+                    ActionId::StashPop => "弹出贮藏 Stash pop".to_string(),
+                    ActionId::Discard => "放弃未暂存改动…".to_string(),
+                    ActionId::Clean => "清理未跟踪文件…".to_string(),
+                    ActionId::Checkout => "切换分支…".to_string(),
+                    ActionId::Branch => "新建并切换分支…".to_string(),
+                    ActionId::ResetHard => "重置到指定提交…".to_string(),
+                    _ => def.title.to_string(),
+                };
+                entries.push(MenuEntry::item(
+                    &label,
+                    if enabled { &hint } else { &reason },
+                    MenuAction::ContextGit(*id),
+                    enabled,
+                    def.destructive,
+                    false,
+                ));
+            }
+        }
+        entries
+    }
+
+    fn build_repo_context_entries(&self, targets: &[RepoInfo]) -> Vec<MenuEntry> {
+        let mut entries = Vec::new();
+        entries.push(MenuEntry::header("常用"));
+        let any_changes = targets.iter().any(|r| !r.changes.is_empty());
+        entries.push(MenuEntry::item(
+            "查看 Diff",
+            if any_changes { "" } else { "无改动" },
+            MenuAction::ContextOpenDiff,
+            any_changes,
+            false,
+            false,
+        ));
+        let refresh_label = if targets.len() > 1 {
+            format!("刷新状态（{} 个仓库）", targets.len())
+        } else {
+            "刷新状态".to_string()
+        };
+        entries.push(MenuEntry::item(
+            &refresh_label,
+            "r",
+            MenuAction::ContextRefresh,
+            true,
+            false,
+            false,
+        ));
+        entries.push(MenuEntry::item(
+            "复制相对路径",
+            "",
+            MenuAction::ContextCopyRel,
+            true,
+            false,
+            false,
+        ));
+        entries.push(MenuEntry::item(
+            "复制绝对路径",
+            "",
+            MenuAction::ContextCopyAbs,
+            true,
+            false,
+            false,
+        ));
+        let remote_applicable = targets
+            .iter()
+            .filter(|r| !r.remote_loaded || crate::actions::has_remote(r))
+            .count();
+        let remote_hint = if remote_applicable == 0 {
+            "无 remote".to_string()
+        } else if remote_applicable < targets.len() {
+            format!("{}/{}", remote_applicable, targets.len())
+        } else {
+            String::new()
+        };
+        entries.push(MenuEntry::item(
+            "复制远端地址",
+            &remote_hint,
+            MenuAction::ContextCopyRemote,
+            remote_applicable > 0,
+            false,
+            false,
+        ));
+        entries.extend(self.git_context_entries(targets));
+        entries
+    }
+
+    fn build_dir_context_entries(&self, dir: &str, repos: &[RepoInfo]) -> Vec<MenuEntry> {
+        let mut entries = Vec::new();
+        entries.push(MenuEntry::header("目录操作"));
+        let collapsed = self.store.is_collapsed(dir);
+        let filter_active = self.store.filter_active();
+        entries.push(MenuEntry::item(
+            if collapsed { "展开此目录" } else { "折叠此目录" },
+            if filter_active {
+                "过滤/仅改动/仅看目录模式下自动展开"
+            } else {
+                ""
+            },
+            MenuAction::DirToggleCollapse(dir.to_string()),
+            !filter_active,
+            false,
+            false,
+        ));
+        entries.push(MenuEntry::item(
+            "仅看此目录",
+            "",
+            MenuAction::DirOnly(dir.to_string()),
+            true,
+            false,
+            false,
+        ));
+        let all_selected = !repos.is_empty()
+            && repos
+                .iter()
+                .all(|r| self.store.selection.contains(&r.abs_path));
+        entries.push(MenuEntry::item(
+            if all_selected {
+                "取消选择此目录"
+            } else {
+                "全选此目录下仓库"
+            },
+            if repos.is_empty() { "目录下没有仓库" } else { "" },
+            MenuAction::DirSelect {
+                dir: dir.to_string(),
+                select: !all_selected,
+            },
+            !repos.is_empty(),
+            false,
+            false,
+        ));
+        entries.push(MenuEntry::item(
+            "刷新目录下所有仓库",
+            "r",
+            MenuAction::ContextRefresh,
+            !repos.is_empty(),
+            false,
+            false,
+        ));
+        entries.push(MenuEntry::item(
+            "复制目录路径",
+            "",
+            MenuAction::DirCopy {
+                dir: dir.to_string(),
+                abs: false,
+            },
+            true,
+            false,
+            false,
+        ));
+        entries.push(MenuEntry::item(
+            "复制绝对路径",
+            "",
+            MenuAction::DirCopy {
+                dir: dir.to_string(),
+                abs: true,
+            },
+            true,
+            false,
+            false,
+        ));
+        entries.extend(self.git_context_entries(repos));
+        entries
+    }
+
+    fn build_file_context_entries(&self, file: &ChangedFile) -> Vec<MenuEntry> {
+        let untracked = file.xy == "??";
+        let staged = file.xy.chars().next().map(|c| c != '.' && c != '?').unwrap_or(false);
+        let unstaged = file.xy.chars().nth(1).map(|c| c != '.' && c != '?').unwrap_or(false);
+        let mut entries = Vec::new();
+        entries.push(MenuEntry::header("文件操作"));
+        entries.push(MenuEntry::item(
+            "查看 Diff",
+            "",
+            MenuAction::FileOpenDiff,
+            true,
+            false,
+            false,
+        ));
+        entries.push(MenuEntry::item(
+            "暂存此文件",
+            if untracked || unstaged { "" } else { "已全部暂存" },
+            MenuAction::FileAction(ActionId::StageFile),
+            untracked || unstaged,
+            false,
+            false,
+        ));
+        entries.push(MenuEntry::item(
+            "取消暂存此文件",
+            if untracked {
+                "未跟踪文件"
+            } else if !staged {
+                "无暂存改动"
+            } else {
+                ""
+            },
+            MenuAction::FileAction(ActionId::UnstageFile),
+            !untracked && staged,
+            false,
+            false,
+        ));
+        if untracked {
+            entries.push(MenuEntry::item(
+                "删除未跟踪文件…",
+                "",
+                MenuAction::FileAction(ActionId::CleanFile),
+                true,
+                true,
+                false,
+            ));
+        } else {
+            entries.push(MenuEntry::item(
+                "放弃此文件改动…",
+                if unstaged { "" } else { "无未暂存改动" },
+                MenuAction::FileAction(ActionId::DiscardFile),
+                unstaged,
+                true,
+                false,
+            ));
+        }
+        entries.push(MenuEntry::item(
+            "复制相对路径",
+            "",
+            MenuAction::FileCopy { abs: false },
+            true,
+            false,
+            false,
+        ));
+        entries.push(MenuEntry::item(
+            "复制绝对路径",
+            "",
+            MenuAction::FileCopy { abs: true },
+            true,
+            false,
+            false,
+        ));
+        entries
+    }
+
+    fn refresh_context_menu_entries(&mut self) {
+        let Some(menu) = self.menu.as_ref() else { return };
+        if menu.kind != MenuKind::Context {
+            return;
+        }
+        let Some(ctx) = menu.ctx.clone() else { return };
+        let entries = match &ctx {
+            ContextTarget::Repo { targets, .. } => {
+                let targets: Vec<RepoInfo> = targets
+                    .iter()
+                    .filter_map(|t| self.store.repos.iter().find(|r| r.abs_path == t.abs_path).cloned())
+                    .collect();
+                if targets.is_empty() {
+                    return;
+                }
+                let ctx2 = ContextTarget::Repo {
+                    targets: targets.clone(),
+                    summary: ctx.summary(),
+                    single: targets.len() == 1,
+                };
+                let entries = self.build_repo_context_entries(&targets);
+                if let Some(m) = self.menu.as_mut() {
+                    m.ctx = Some(ctx2);
+                }
+                entries
+            }
+            ContextTarget::Dir { dir, repos, .. } => {
+                let fresh: Vec<RepoInfo> = self
+                    .store
+                    .repos
+                    .iter()
+                    .filter(|r| r.path == *dir || r.path.starts_with(&format!("{}/", dir)))
+                    .cloned()
+                    .collect();
+                let _ = repos;
+                let dirty = fresh.iter().filter(|r| r.is_dirty_or_error()).count();
+                let ctx2 = ContextTarget::Dir {
+                    dir: dir.clone(),
+                    repos: fresh.clone(),
+                    summary: format!("目录 {}（{} 个仓库，{} 个有改动）", dir, fresh.len(), dirty),
+                };
+                let entries = self.build_dir_context_entries(dir, &fresh);
+                if let Some(m) = self.menu.as_mut() {
+                    m.summary = ctx2.summary();
+                    m.ctx = Some(ctx2);
+                }
+                entries
+            }
+            ContextTarget::File { .. } => return,
+        };
+        if let Some(menu) = self.menu.as_mut() {
+            let prev_selected = menu.selected;
+            menu.entries = entries;
+            let still_ok = menu
+                .entries
+                .get(prev_selected)
+                .map(|e| e.is_selectable())
+                .unwrap_or(false);
+            if !still_ok {
+                menu.selected = menu
+                    .entries
+                    .iter()
+                    .position(|e| e.is_selectable())
+                    .unwrap_or(0);
+            }
+        }
+    }
+
+    // ---------- Picker ----------
+
+    fn open_picker(&mut self, kind: PickerKind, action: ActionId, targets: Vec<RepoInfo>, skip_unavailable: bool) {
+        let Some(primary) = targets.first().cloned() else { return };
+        let origin_batch = self.mode == Mode::Batch;
+        self.picker_seq += 1;
+        let seq = self.picker_seq;
+        let title = match kind {
+            PickerKind::Branch => "切换分支",
+            PickerKind::Commit => "重置到提交",
+        };
+        let summary = match kind {
+            PickerKind::Branch => format!(
+                "目标：{} · 正在读取 {} 的分支…",
+                picker_target_summary(&targets),
+                primary.path
+            ),
+            PickerKind::Commit => format!(
+                "目标：{} · 正在读取 {} 的提交…",
+                picker_target_summary(&targets),
+                primary.path
+            ),
+        };
+        let buttons = match kind {
+            PickerKind::Branch => vec![
+                PickerButton { id: "refresh".into(), label: "刷新 r".into(), danger: false },
+                PickerButton { id: "manual".into(), label: "手动输入 i".into(), danger: false },
+                PickerButton { id: "cancel".into(), label: "取消 Esc".into(), danger: true },
+            ],
+            PickerKind::Commit => vec![
+                PickerButton { id: "more".into(), label: "加载更多 +".into(), danger: false },
+                PickerButton { id: "refresh".into(), label: "刷新 r".into(), danger: false },
+                PickerButton { id: "manual".into(), label: "手动输入 i".into(), danger: false },
+                PickerButton { id: "cancel".into(), label: "取消 Esc".into(), danger: true },
+            ],
+        };
+        self.picker = Some(PickerState {
+            kind,
+            title: title.to_string(),
+            summary,
+            items: Vec::new(),
+            selected: 0,
+            scroll: 0,
+            loading: true,
+            loading_more: false,
+            error: None,
+            empty_text: match kind {
+                PickerKind::Branch => "没有本地分支（按 i 手动输入）".to_string(),
+                PickerKind::Commit => "没有提交（按 i 手动输入 ref）".to_string(),
+            },
+            has_more: false,
+            action,
+            targets: targets.clone(),
+            primary_path: primary.path.clone(),
+            origin_batch,
+            skip_unavailable,
+            seq,
+            buttons,
+            box_rect: Rect::default(),
+            list_height: 10,
+            scroll_max: 0,
+        });
+        self.mode = Mode::Picker;
+        self.hover = None;
+        let tx = self.tx.clone();
+        let repo_abs = primary.abs_path.clone();
+        match kind {
+            PickerKind::Branch => {
+                std::thread::spawn(move || {
+                    let result = list_branches(&repo_abs);
+                    let _ = tx.send(AppEvent::Branches {
+                        seq,
+                        repo_abs,
+                        result,
+                    });
+                });
+            }
+            PickerKind::Commit => {
+                let repo_abs2 = repo_abs.clone();
+                std::thread::spawn(move || {
+                    let result = list_commits(&repo_abs2, 0, 10);
+                    let _ = tx.send(AppEvent::Commits {
+                        seq,
+                        skip: 0,
+                        result,
+                    });
+                });
+            }
+        }
+    }
+
+    fn picker_move(&mut self, delta: isize) {
+        let Some(p) = self.picker.as_mut() else { return };
+        if p.items.is_empty() {
+            return;
+        }
+        let mut idx = p.selected as isize;
+        let len = p.items.len() as isize;
+        loop {
+            idx += delta;
+            if idx < 0 || idx >= len {
+                return;
+            }
+            if !p.items[idx as usize].disabled {
+                p.selected = idx as usize;
+                break;
+            }
+        }
+        let h = p.list_height.max(1);
+        if p.selected < p.scroll {
+            p.scroll = p.selected;
+        } else if p.selected >= p.scroll + h {
+            p.scroll = p.selected + 1 - h;
+        }
+    }
+
+    fn picker_edge(&mut self, last: bool) {
+        let Some(p) = self.picker.as_mut() else { return };
+        let target = if last {
+            p.items.iter().rposition(|it| !it.disabled)
+        } else {
+            p.items.iter().position(|it| !it.disabled)
+        };
+        if let Some(i) = target {
+            p.selected = i;
+            let h = p.list_height.max(1);
+            if p.selected < p.scroll {
+                p.scroll = p.selected;
+            } else if p.selected >= p.scroll + h {
+                p.scroll = p.selected + 1 - h;
+            }
+        }
+    }
+
+    fn picker_confirm(&mut self) {
+        let Some(p) = self.picker.as_ref() else { return };
+        let Some(item) = p.items.get(p.selected) else { return };
+        if item.disabled {
+            return;
+        }
+        let value = item.value.clone();
+        let kind = p.kind;
+        let action = p.action;
+        let targets = p.targets.clone();
+        let skip = p.skip_unavailable;
+        match kind {
+            PickerKind::Branch => {
+                self.picker = None;
+                self.mode = Mode::List;
+                self.execute_batch(action, &value, targets, skip);
+            }
+            PickerKind::Commit => {
+                self.picker = None;
+                self.mode = Mode::List;
+                self.open_confirm(action, value, targets, skip);
+            }
+        }
+    }
+
+    fn picker_cancel(&mut self) {
+        let Some(p) = self.picker.take() else { return };
+        let title = match p.kind {
+            PickerKind::Branch => "已取消切换分支",
+            PickerKind::Commit => "已取消重置",
+        };
+        self.mode = if p.origin_batch { Mode::Batch } else { Mode::List };
+        self.show_toast(title, theme::MUTED);
+    }
+
+    fn picker_refresh(&mut self) {
+        let Some(p) = self.picker.as_ref() else { return };
+        let kind = p.kind;
+        let action = p.action;
+        let targets = p.targets.clone();
+        let skip = p.skip_unavailable;
+        let origin_batch = p.origin_batch;
+        let _ = origin_batch;
+        if self.mode == Mode::Batch {
+            // 理论上 picker 覆盖了 mode；保留原 origin
+            self.mode = if p.origin_batch { Mode::Batch } else { Mode::List };
+        }
+        self.open_picker(kind, action, targets, skip);
+    }
+
+    fn picker_manual_input(&mut self) {
+        let Some(p) = self.picker.take() else { return };
+        let return_mode = if p.origin_batch { Mode::Batch } else { Mode::List };
+        self.mode = return_mode;
+        self.open_prompt(p.action, p.targets, p.skip_unavailable, return_mode);
+    }
+
+    fn picker_load_more(&mut self) {
+        let Some(p) = self.picker.as_mut() else { return };
+        if p.kind != PickerKind::Commit {
+            return;
+        }
+        if p.loading_more || p.loading {
+            return;
+        }
+        if !p.has_more {
+            self.show_toast("没有更多提交了", theme::MUTED);
+            return;
+        }
+        p.loading_more = true;
+        p.summary = format!("目标：{} · 正在加载更多提交…", picker_target_summary(&p.targets));
+        let seq = p.seq;
+        let skip = p.items.len();
+        let repo_abs = p.primary_path.clone();
+        // 需要 abs 路径
+        let abs = self
+            .store
+            .repos
+            .iter()
+            .find(|r| r.path == repo_abs)
+            .map(|r| r.abs_path.clone())
+            .unwrap_or_else(|| format!("{}/{}", self.root, repo_abs));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = list_commits(&abs, skip, 10);
+            let _ = tx.send(AppEvent::Commits { seq, skip, result });
+        });
+    }
+
+    // ---------- Diff ----------
+
+    fn enter_diff(&mut self, select_file: Option<&str>) {
+        let Some(row) = self.current_row() else { return };
+        let repo_abs = match row {
+            ListRow::Repo { repo, .. } => Some(repo.abs_path.clone()),
+            ListRow::Dir { repos, .. } => repos
+                .iter()
+                .find(|r| r.dirty && !r.changes.is_empty())
+                .or_else(|| repos.iter().find(|r| !r.changes.is_empty()))
+                .map(|r| r.abs_path.clone()),
+        };
+        let Some(abs) = repo_abs else {
+            self.show_toast("没有可查看的改动", theme::YELLOW);
+            return;
+        };
+        self.enter_diff_for(&abs, select_file);
+    }
+
+    fn enter_diff_for(&mut self, repo_abs: &str, select_file: Option<&str>) {
+        let fresh = read_repo_status(&self.root, repo_abs);
+        // 更新 store 中对应仓库
+        if let Some(slot) = self.store.repos.iter_mut().find(|r| r.abs_path == repo_abs) {
+            let remote = slot.remote.clone();
+            let remote_loaded = slot.remote_loaded;
+            *slot = fresh.clone();
+            slot.remote = remote;
+            slot.remote_loaded = remote_loaded;
+        }
+        self.rebuild_rows();
+        if let Some(err) = &fresh.error {
+            self.show_toast(&format!("读取仓库失败：{}", err), theme::RED);
+            return;
+        }
+        if fresh.changes.is_empty() {
+            self.show_toast("没有可查看的改动", theme::YELLOW);
+            return;
+        }
+        let mut selected = 0;
+        if let Some(path) = select_file {
+            if let Some(pos) = fresh.changes.iter().position(|f| f.path == path) {
+                selected = pos;
+            }
+        }
+        self.diff_seq += 1;
+        let seq = self.diff_seq;
+        self.diff = Some(DiffState {
+            repo: fresh.clone(),
+            files: fresh.changes.clone(),
+            selected,
+            file_scroll: 0,
+            scroll: 0,
+            diff: None,
+            loading: true,
+            error: None,
+            seq,
+            view_h: 10,
+            max_scroll: 0,
+            files_view_h: 10,
+        });
+        self.diff_scroll = 0;
+        self.mode = Mode::Diff;
+        self.hover = None;
+        self.load_selected_diff();
+    }
+
+    fn load_selected_diff(&mut self) {
+        let Some(diff) = self.diff.as_ref() else { return };
+        let Some(file) = diff.files.get(diff.selected).cloned() else { return };
+        self.diff_seq += 1;
+        let seq = self.diff_seq;
+        let repo_abs = diff.repo.abs_path.clone();
+        if let Some(d) = self.diff.as_mut() {
+            d.seq = seq;
+            d.loading = true;
+            d.diff = None;
+            d.error = None;
+            d.scroll = 0;
+        }
+        self.diff_scroll = 0;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = load_file_diff(&repo_abs, file);
+            let _ = tx.send(AppEvent::DiffLoaded { seq, result });
+        });
+    }
+
+    fn diff_move_file(&mut self, delta: isize) {
+        let Some(diff) = self.diff.as_mut() else { return };
+        if diff.files.is_empty() {
+            return;
+        }
+        let next = (diff.selected as isize + delta).clamp(0, diff.files.len() as isize - 1) as usize;
+        if next == diff.selected {
+            return;
+        }
+        diff.selected = next;
+        let h = diff.files_view_h.max(1);
+        if diff.selected < diff.file_scroll {
+            diff.file_scroll = diff.selected;
+        } else if diff.selected >= diff.file_scroll + h {
+            diff.file_scroll = diff.selected + 1 - h;
+        }
+        self.load_selected_diff();
+    }
+
+    fn select_diff_file_by_path(&mut self, path: &str) {
+        let Some(diff) = self.diff.as_mut() else { return };
+        if let Some(pos) = diff.files.iter().position(|f| f.path == path) {
+            diff.selected = pos;
+            let h = diff.files_view_h.max(1);
+            if diff.selected < diff.file_scroll {
+                diff.file_scroll = diff.selected;
+            } else if diff.selected >= diff.file_scroll + h {
+                diff.file_scroll = diff.selected + 1 - h;
+            }
+            self.load_selected_diff();
+        }
+    }
+
+    fn diff_scroll_by(&mut self, delta: isize) {
+        let Some(diff) = self.diff.as_ref() else { return };
+        let max = diff.max_scroll;
+        let next = (diff.scroll as isize + delta).clamp(0, max as isize) as usize;
+        if let Some(d) = self.diff.as_mut() {
+            d.scroll = next;
+        }
+        self.diff_scroll = next;
+    }
+
+    fn close_diff(&mut self) {
+        self.diff = None;
+        self.mode = Mode::List;
+        self.hover = None;
+    }
+
+    // ---------- 事件处理 ----------
+
+    pub fn tick(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(toast) = &self.toast {
+            if Instant::now() >= toast.expires_at {
+                self.toast = None;
+                changed = true;
+            }
+        }
+        while let Ok(ev) = self.rx.try_recv() {
+            self.handle_app_event(ev);
+            changed = true;
+        }
+        changed
+    }
+
+    fn handle_app_event(&mut self, ev: AppEvent) {
+        match ev {
+            AppEvent::Load(msg) => match msg {
+                LoadMessage::Discovered { total } => {
+                    self.load_total = total;
+                    self.load_done = 0;
+                    self.set_status(&format!("正在加载仓库状态… 0/{}", total), theme::YELLOW);
+                }
+                LoadMessage::Progress { done, total } => {
+                    self.load_done = done;
+                    self.load_total = total;
+                    self.set_status(&format!("正在加载仓库状态… {}/{}", done, total), theme::YELLOW);
+                }
+                LoadMessage::Done { repos, .. } => {
+                    self.loading = false;
+                    self.scanning = false;
+                    let n = repos.len();
+                    self.store.set_repos(repos);
+                    self.rebuild_rows();
+                    self.set_status(&format!("已加载 {} 个仓库", n), theme::GREEN);
+                    self.maybe_load_cursor_remote();
+                }
+            },
+            AppEvent::BatchProgress { done, total } => {
+                if let Some(result) = self.result.as_mut() {
+                    result.done = done;
+                    result.total = total;
+                }
+                if let Some(result) = self.result.as_ref() {
+                    self.set_status(
+                        &format!("正在执行 {}（{}/{}）…", result.title, done, total),
+                        theme::YELLOW,
+                    );
+                }
+            }
+            AppEvent::BatchDone { results } => {
+                self.busy = false;
+                let action_id = self.result.as_ref().map(|r| r.action).unwrap_or(ActionId::Status);
+                let title = self.result.as_ref().map(|r| r.title.clone()).unwrap_or_default();
+                let ok = results.iter().filter(|r| r.ok).count();
+                let fail = results.iter().filter(|r| !r.ok && !r.skipped).count();
+                let skipped = results.iter().filter(|r| r.skipped).count();
+                let affected: Vec<String> = results
+                    .iter()
+                    .filter(|r| !r.skipped)
+                    .map(|r| r.repo_abs.clone())
+                    .collect();
+                if let Some(result) = self.result.as_mut() {
+                    result.results = results;
+                    result.executing = false;
+                    result.total = ok + fail + skipped;
+                }
+                let mut parts = vec![format!("成功 {}", ok), format!("失败 {}", fail)];
+                if skipped > 0 {
+                    parts.push(format!("跳过 {}", skipped));
+                }
+                let color = if fail > 0 { theme::RED } else { theme::GREEN };
+                let msg = format!("{}: {}（状态已刷新）", title, parts.join(" · "));
+                let targets: Vec<RepoInfo> = self
+                    .store
+                    .repos
+                    .iter()
+                    .filter(|r| affected.contains(&r.abs_path))
+                    .cloned()
+                    .collect();
+                let _ = action_id;
+                if targets.is_empty() {
+                    self.show_toast(&msg, color);
+                } else {
+                    self.set_status(&format!("{}: {}（刷新状态中…）", title, parts.join(" · ")), color);
+                    self.spawn_refresh(targets, Some((msg, color)));
+                }
+            }
+            AppEvent::RepoRefreshed(fresh) => {
+                if let Some(slot) = self.store.repos.iter_mut().find(|r| r.abs_path == fresh.abs_path) {
+                    let remote = slot.remote.clone();
+                    let remote_loaded = slot.remote_loaded;
+                    *slot = fresh;
+                    slot.remote = remote;
+                    slot.remote_loaded = remote_loaded;
+                }
+            }
+            AppEvent::RefreshComplete { count } => {
+                self.pending_refresh = self.pending_refresh.saturating_sub(1);
+                self.rebuild_rows();
+                if self.pending_refresh == 0 {
+                    if let Some((msg, color)) = self.refresh_toast.take() {
+                        self.show_toast(&msg, color);
+                    } else if count > 0 {
+                        self.show_toast(&format!("已刷新 {} 个仓库", count), theme::GREEN);
+                    }
+                }
+                if self.mode == Mode::Diff {
+                    // 刷新 diff 仓库文件列表
+                    if let Some(diff) = self.diff.as_ref() {
+                        if let Some(fresh) = self.store.repos.iter().find(|r| r.abs_path == diff.repo.abs_path).cloned() {
+                            let files = fresh.changes.clone();
+                            if let Some(d) = self.diff.as_mut() {
+                                d.repo = fresh;
+                                d.files = files;
+                                if d.selected >= d.files.len() {
+                                    d.selected = d.files.len().saturating_sub(1);
+                                }
+                            }
+                        }
+                    }
+                }
+                self.maybe_load_cursor_remote();
+            }
+            AppEvent::RemoteLoaded { abs_path, remote } => {
+                self.pending_remote.remove(&abs_path);
+                if let Some(slot) = self.store.repos.iter_mut().find(|r| r.abs_path == abs_path) {
+                    slot.remote = remote;
+                    slot.remote_loaded = true;
+                }
+                self.rebuild_rows();
+                self.refresh_context_menu_entries();
+            }
+            AppEvent::Branches { seq, repo_abs, result } => {
+                let Some(p) = self.picker.as_mut() else { return };
+                if p.seq != seq || p.kind != PickerKind::Branch {
+                    return;
+                }
+                p.loading = false;
+                let path = self
+                    .store
+                    .repos
+                    .iter()
+                    .find(|r| r.abs_path == repo_abs)
+                    .map(|r| r.path.clone())
+                    .unwrap_or(repo_abs);
+                match result {
+                    Ok(branches) => {
+                        p.items = branches
+                            .iter()
+                            .map(|b| PickerItem {
+                                label: b.name.clone(),
+                                hint: if b.current {
+                                    "当前分支".to_string()
+                                } else if !b.upstream.is_empty() {
+                                    format!("→ {}", b.upstream)
+                                } else {
+                                    b.date.clone()
+                                },
+                                active: b.current,
+                                disabled: b.current,
+                                reason: "当前分支".to_string(),
+                                value: b.name.clone(),
+                            })
+                            .collect();
+                        p.summary = format!(
+                            "目标：{} · 分支来自 {}（共 {} 个本地分支）",
+                            picker_target_summary(&p.targets),
+                            path,
+                            p.items.len()
+                        );
+                        p.selected = p
+                            .items
+                            .iter()
+                            .position(|it| !it.disabled)
+                            .unwrap_or(0);
+                        p.scroll = 0;
+                    }
+                    Err(e) => {
+                        p.items.clear();
+                        p.error = Some(e.clone());
+                        p.summary = format!(
+                            "目标：{} · 读取 {} 的分支失败：{}",
+                            picker_target_summary(&p.targets),
+                            path,
+                            e
+                        );
+                        p.empty_text = format!("读取分支失败：{}（按 i 手动输入）", e);
+                    }
+                }
+            }
+            AppEvent::Commits { seq, skip, result } => {
+                let Some(p) = self.picker.as_mut() else { return };
+                if p.seq != seq || p.kind != PickerKind::Commit {
+                    return;
+                }
+                p.loading = false;
+                p.loading_more = false;
+                let path = p.primary_path.clone();
+                match result {
+                    Ok((commits, has_more)) => {
+                        if skip == 0 {
+                            p.items.clear();
+                        }
+                        for c in commits {
+                            p.items.push(PickerItem {
+                                label: format!("{} {}", c.short, c.subject),
+                                hint: format!("{} · {}", c.author, c.date),
+                                active: false,
+                                disabled: false,
+                                reason: String::new(),
+                                value: c.short,
+                            });
+                        }
+                        p.has_more = has_more;
+                        p.error = None;
+                        p.summary = format!(
+                            "目标：{} · 列表来自 {}（已加载 {} 条，{}）",
+                            picker_target_summary(&p.targets),
+                            path,
+                            p.items.len(),
+                            if has_more { "可加载更多" } else { "已全部加载" }
+                        );
+                        if p.selected >= p.items.len() {
+                            p.selected = p.items.len().saturating_sub(1);
+                        }
+                    }
+                    Err(e) => {
+                        if skip == 0 {
+                            p.items.clear();
+                            p.error = Some(e.clone());
+                            p.summary = format!(
+                                "目标：{} · 读取 {} 的提交失败：{}",
+                                picker_target_summary(&p.targets),
+                                path,
+                                e
+                            );
+                            p.empty_text = format!("读取提交失败：{}（按 i 手动输入 ref）", e);
+                        } else {
+                            p.has_more = true;
+                            p.summary = format!(
+                                "目标：{} · 加载更多失败：{}",
+                                picker_target_summary(&p.targets),
+                                e
+                            );
+                            self.show_toast(&format!("加载更多失败：{}", e), theme::RED);
+                        }
+                    }
+                }
+            }
+            AppEvent::DiffLoaded { seq, result } => {
+                let Some(diff) = self.diff.as_mut() else { return };
+                if diff.seq != seq || self.mode != Mode::Diff {
+                    return;
+                }
+                diff.loading = false;
+                if let Some(err) = &result.error {
+                    diff.error = Some(err.clone());
+                }
+                diff.diff = Some(result);
+                diff.scroll = 0;
+                self.diff_scroll = 0;
+            }
+        }
+    }
+
+    pub fn maybe_load_cursor_remote(&mut self) {
+        if self.mode != Mode::List {
+            return;
+        }
+        let Some(ListRow::Repo { repo, .. }) = self.current_row() else {
+            self.detail_repo_loaded_for = None;
+            return;
+        };
+        if repo.remote_loaded || self.pending_remote.contains(&repo.abs_path) {
+            return;
+        }
+        self.pending_remote.insert(repo.abs_path.clone());
+        let abs = repo.abs_path.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let remote = load_remote_for(&abs);
+            let _ = tx.send(AppEvent::RemoteLoaded {
+                abs_path: abs,
+                remote,
+            });
+        });
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.kind != crossterm::event::KeyEventKind::Press
+            && key.kind != crossterm::event::KeyEventKind::Repeat
+        {
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Char('d') | KeyCode::Char('D'))
+        {
+            self.quit = true;
+            return;
+        }
+        // 1. 菜单（排序/更多/右键）
+        if self.menu.is_some() {
+            self.handle_menu_key(key);
+            return;
+        }
+        // 2. Picker
+        if self.picker.is_some() {
+            self.handle_picker_key(key);
+            return;
+        }
+        // 3. 输入框
+        if self.input.is_some() {
+            self.handle_input_key(key);
+            return;
+        }
+        if self.busy {
+            return;
+        }
+        match self.mode {
+            Mode::List => self.handle_list_key(key),
+            Mode::Batch => self.handle_batch_key(key),
+            Mode::Diff => self.handle_diff_key(key),
+            Mode::Help => self.handle_help_key(key),
+            Mode::Result => self.handle_result_key(key),
+            Mode::Confirm => self.handle_confirm_key(key),
+            Mode::Picker => {}
+        }
+    }
+
+    fn handle_menu_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.menu = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.menu_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.menu_move(1),
+            KeyCode::PageUp => {
+                for _ in 0..5 {
+                    self.menu_move(-1);
+                }
+            }
+            KeyCode::PageDown => {
+                for _ in 0..5 {
+                    self.menu_move(1);
+                }
+            }
+            KeyCode::Home => self.menu_edge(false),
+            KeyCode::End => self.menu_edge(true),
+            KeyCode::Char('g') => self.menu_edge(false),
+            KeyCode::Char('G') => self.menu_edge(true),
+            KeyCode::Enter | KeyCode::Char('\n') => self.menu_confirm(),
+            KeyCode::Char(c) if c.is_ascii_digit() => {
+                if let Some(menu) = self.menu.as_ref() {
+                    if menu.kind != MenuKind::Context {
+                        let idx = (c as u8 - b'1') as usize;
+                        if idx < menu.entries.len() && menu.entries[idx].is_selectable() {
+                            if let Some(m) = self.menu.as_mut() {
+                                m.selected = idx;
+                            }
+                            self.menu_confirm();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_picker_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.picker_cancel(),
+            KeyCode::Up | KeyCode::Char('k') => self.picker_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.picker_move(1),
+            KeyCode::PageUp => {
+                for _ in 0..8 {
+                    self.picker_move(-1);
+                }
+            }
+            KeyCode::PageDown => {
+                for _ in 0..8 {
+                    self.picker_move(1);
+                }
+            }
+            KeyCode::Home | KeyCode::Char('g') => self.picker_edge(false),
+            KeyCode::End | KeyCode::Char('G') => self.picker_edge(true),
+            KeyCode::Enter | KeyCode::Char('\n') => self.picker_confirm(),
+            KeyCode::Char('r') => self.picker_refresh(),
+            KeyCode::Char('i') => self.picker_manual_input(),
+            KeyCode::Char('+') => self.picker_load_more(),
+            _ => {}
+        }
+    }
+
+    fn handle_input_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.cancel_input(),
+            KeyCode::Enter | KeyCode::Char('\n') => self.submit_input(),
+            KeyCode::Backspace => {
+                if let Some(input) = self.input.as_mut() {
+                    if input.cursor > 0 {
+                        let byte_idx = char_to_byte(&input.value, input.cursor - 1);
+                        let ch_len = input.value[byte_idx..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                        input.value.replace_range(byte_idx..byte_idx + ch_len, "");
+                        input.cursor -= 1;
+                        input.error = None;
+                        self.on_input_changed();
+                    }
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(input) = self.input.as_mut() {
+                    let count = input.value.chars().count();
+                    if input.cursor < count {
+                        let byte_idx = char_to_byte(&input.value, input.cursor);
+                        let ch_len = input.value[byte_idx..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                        input.value.replace_range(byte_idx..byte_idx + ch_len, "");
+                        input.error = None;
+                        self.on_input_changed();
+                    }
+                }
+            }
+            KeyCode::Left => {
+                if let Some(input) = self.input.as_mut() {
+                    input.cursor = input.cursor.saturating_sub(1);
+                }
+            }
+            KeyCode::Right => {
+                if let Some(input) = self.input.as_mut() {
+                    let count = input.value.chars().count();
+                    if input.cursor < count {
+                        input.cursor += 1;
+                    }
+                }
+            }
+            KeyCode::Home => {
+                if let Some(input) = self.input.as_mut() {
+                    input.cursor = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Some(input) = self.input.as_mut() {
+                    input.cursor = input.value.chars().count();
+                }
+            }
+            KeyCode::Char(c) => {
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    return;
+                }
+                if let Some(input) = self.input.as_mut() {
+                    let byte_idx = char_to_byte(&input.value, input.cursor);
+                    input.value.insert(byte_idx, c);
+                    input.cursor += 1;
+                    input.error = None;
+                    self.on_input_changed();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_input_changed(&mut self) {
+        let filter_value = match self.input.as_ref() {
+            Some(InputState {
+                purpose: InputPurpose::Filter,
+                value,
+                ..
+            }) => Some(value.clone()),
+            _ => None,
+        };
+        if let Some(value) = filter_value {
+            self.store.set_filter(&value);
+            self.rebuild_rows();
+        }
+    }
+
+    fn handle_list_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('?') => self.open_help(),
+            KeyCode::Char('/') => self.open_filter_input(),
+            KeyCode::Char('D') => self.toggle_dirty_only(),
+            KeyCode::Char('s') => self.cycle_sort(),
+            KeyCode::Char('S') => self.toggle_sort_dir(),
+            KeyCode::Char('Z') => {
+                if self.store.filter_active() {
+                    self.show_toast("过滤/仅改动/仅看目录模式下自动展开", theme::MUTED);
+                } else {
+                    self.store.collapse_all();
+                    self.rebuild_rows();
+                    self.set_status("已全部折叠", theme::MUTED);
+                }
+            }
+            KeyCode::Char('X') => {
+                self.store.expand_all();
+                self.rebuild_rows();
+                self.set_status("已全部展开", theme::MUTED);
+            }
+            KeyCode::Char('z') => self.toggle_collapse_current(),
+            KeyCode::Char('a') => {
+                self.store.select_all();
+                self.rebuild_rows();
+                let n = self.store.selection.len();
+                self.set_status(&format!("已全选 {} 个可见仓库", n), theme::ACCENT);
+            }
+            KeyCode::Char('u') => {
+                self.store.clear_selection();
+                self.rebuild_rows();
+                self.set_status("已清空选择", theme::MUTED);
+            }
+            KeyCode::Char('f') => self.start_load(true),
+            KeyCode::Char('r') => self.refresh_current_row(),
+            KeyCode::Char('d') => self.enter_diff(None),
+            KeyCode::Char('m') | KeyCode::F(10) => self.open_context_for_cursor(None),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.move_cursor_by(-1);
+                self.maybe_load_cursor_remote();
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.move_cursor_by(1);
+                self.maybe_load_cursor_remote();
+            }
+            KeyCode::PageUp => {
+                self.move_cursor_by(-10);
+                self.maybe_load_cursor_remote();
+            }
+            KeyCode::PageDown => {
+                self.move_cursor_by(10);
+                self.maybe_load_cursor_remote();
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.move_cursor_to(0);
+                self.maybe_load_cursor_remote();
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                if !self.rows.is_empty() {
+                    self.move_cursor_to(self.rows.len() - 1);
+                }
+                self.maybe_load_cursor_remote();
+            }
+            KeyCode::Left | KeyCode::Char('h') => self.collapse_or_parent(),
+            KeyCode::Right | KeyCode::Char('l') => self.expand_or_enter(),
+            KeyCode::Enter | KeyCode::Char('\n') => self.open_batch_menu(),
+            KeyCode::Esc => self.clear_filter_or_selection(),
+            KeyCode::Char(' ') | KeyCode::Char('v') => self.toggle_selection_current(),
+            _ => {}
+        }
+    }
+
+    fn open_context_for_cursor(&mut self, pointer: Option<(u16, u16)>) {
+        let Some(row) = self.current_row() else { return };
+        let (x, y) = pointer.unwrap_or((self.term_size.0 / 3, (self.cursor as u16) + 4));
+        match row {
+            ListRow::Repo { .. } => self.open_repo_context(self.cursor, x, y),
+            ListRow::Dir { .. } => self.open_dir_context(self.cursor, x, y),
+        }
+    }
+
+    fn handle_batch_key(&mut self, key: KeyEvent) {
+        let action_list = actions();
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::List;
+                self.show_toast("已取消", theme::MUTED);
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if self.batch.selected > 0 {
+                    self.batch.selected -= 1;
+                }
+                self.ensure_batch_visible(action_list.len());
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.batch.selected + 1 < action_list.len() {
+                    self.batch.selected += 1;
+                }
+                self.ensure_batch_visible(action_list.len());
+            }
+            KeyCode::Enter | KeyCode::Char('\n') => {
+                if let Some(def) = action_list.get(self.batch.selected).cloned() {
+                    self.trigger_batch_action(def);
+                }
+            }
+            KeyCode::Char(c) => {
+                if let Some(def) = find_action_by_key(&c.to_string()) {
+                    self.trigger_batch_action(def);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ensure_batch_visible(&mut self, total: usize) {
+        let h = self.batch.view_h.max(1);
+        if self.batch.selected < self.batch.scroll {
+            self.batch.scroll = self.batch.selected;
+        } else if self.batch.selected >= self.batch.scroll + h {
+            self.batch.scroll = self.batch.selected + 1 - h;
+        }
+        let max_scroll = total.saturating_sub(h);
+        if self.batch.scroll > max_scroll {
+            self.batch.scroll = max_scroll;
+        }
+    }
+
+    fn handle_diff_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('d') => self.close_diff(),
+            KeyCode::Up | KeyCode::Char('k') => self.diff_move_file(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.diff_move_file(1),
+            KeyCode::PageUp => self.diff_scroll_by(-((self.diff_view_h as isize * 85) / 100).max(1)),
+            KeyCode::PageDown => self.diff_scroll_by(((self.diff_view_h as isize * 85) / 100).max(1)),
+            KeyCode::Home | KeyCode::Char('g') => self.diff_scroll_by(-(self.diff_max_scroll as isize)),
+            KeyCode::End | KeyCode::Char('G') => self.diff_scroll_by(self.diff_max_scroll as isize),
+            KeyCode::Char('m') | KeyCode::F(10) => self.open_file_context_for_diff_cursor(None),
+            _ => {}
+        }
+    }
+
+    fn open_file_context_for_diff_cursor(&mut self, pointer: Option<(u16, u16)>) {
+        let Some(diff) = self.diff.as_ref() else { return };
+        let Some(file) = diff.files.get(diff.selected).cloned() else { return };
+        let (x, y) = pointer.unwrap_or((self.term_size.0 / 2, self.term_size.1 / 2));
+        let repo = diff.repo.clone();
+        self.open_file_context(repo, file, true, x, y);
+    }
+
+    fn handle_help_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => {
+                self.mode = Mode::List;
+                self.help_scroll = 0;
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.help_scroll_by(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.help_scroll_by(1),
+            KeyCode::PageUp => self.help_scroll_by(-12),
+            KeyCode::PageDown => self.help_scroll_by(12),
+            KeyCode::Home | KeyCode::Char('g') => self.help_scroll_by(-(self.help_max_scroll as isize)),
+            KeyCode::End | KeyCode::Char('G') => self.help_scroll_by(self.help_max_scroll as isize),
+            _ => {}
+        }
+    }
+
+    fn help_scroll_by(&mut self, delta: isize) {
+        let next = (self.help_scroll as isize + delta).clamp(0, self.help_max_scroll as isize) as usize;
+        self.help_scroll = next;
+    }
+
+    fn handle_result_key(&mut self, key: KeyEvent) {
+        if self.busy {
+            return;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.mode = Mode::List;
+                self.hover = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.result_scroll_by(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.result_scroll_by(1),
+            KeyCode::PageUp => self.result_scroll_by(-15),
+            KeyCode::PageDown => self.result_scroll_by(15),
+            KeyCode::Home | KeyCode::Char('g') => self.result_scroll_by(-(self.result_max_scroll as isize)),
+            KeyCode::End | KeyCode::Char('G') => self.result_scroll_by(self.result_max_scroll as isize),
+            _ => {}
+        }
+    }
+
+    fn result_scroll_by(&mut self, delta: isize) {
+        let next = (self.result_scroll as isize + delta).clamp(0, self.result_max_scroll as isize) as usize;
+        self.result_scroll = next;
+    }
+
+    fn handle_confirm_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => self.confirm_yes(),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.confirm_no(),
+            _ => {}
+        }
+    }
+
+    // ---------- 鼠标 ----------
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let x = mouse.column;
+        let y = mouse.row;
+        match mouse.kind {
+            MouseEventKind::Moved => self.handle_mouse_move(x, y),
+            MouseEventKind::Down(MouseButton::Left) => self.handle_left_down(x, y),
+            MouseEventKind::Down(MouseButton::Right) => self.handle_right_down(x, y),
+            MouseEventKind::Up(_) => {
+                self.scroll_drag = None;
+            }
+            MouseEventKind::Drag(_) => {
+                if let Some(area) = self.scroll_drag {
+                    self.drag_scroll(area, y);
+                }
+            }
+            MouseEventKind::ScrollUp => self.handle_scroll(x, y, -3),
+            MouseEventKind::ScrollDown => self.handle_scroll(x, y, 3),
+            _ => {}
+        }
+    }
+
+    fn hit_at(&self, x: u16, y: u16) -> Option<HitId> {
+        for region in self.hit_regions.iter().rev() {
+            let r = region.rect;
+            if x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height {
+                return Some(region.id.clone());
+            }
+        }
+        None
+    }
+
+    fn handle_mouse_move(&mut self, x: u16, y: u16) {
+        let hit = self.hit_at(x, y);
+        if let Some(menu) = self.menu.as_mut() {
+            if let Some(HitId::MenuItem(idx)) = &hit {
+                if let Some(e) = menu.entries.get(*idx) {
+                    if e.is_selectable() {
+                        menu.selected = *idx;
+                        let visible = menu.visible_rows.max(1);
+                        if menu.selected < menu.scroll {
+                            menu.scroll = menu.selected;
+                        } else if menu.selected >= menu.scroll + visible {
+                            menu.scroll = menu.selected + 1 - visible;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(p) = self.picker.as_mut() {
+            if let Some(HitId::PickerItem(idx)) = &hit {
+                if let Some(item) = p.items.get(*idx) {
+                    if !item.disabled {
+                        p.selected = *idx;
+                        let h = p.list_height.max(1);
+                        if p.selected < p.scroll {
+                            p.scroll = p.selected;
+                        } else if p.selected >= p.scroll + h {
+                            p.scroll = p.selected + 1 - h;
+                        }
+                    }
+                }
+            }
+        }
+        // 列表行 hover（区分 checkbox / fold 区域）
+        let new_hover = match &hit {
+            Some(HitId::ListRow(idx)) => {
+                if let Some(ListRow::Repo { .. }) | Some(ListRow::Dir { .. }) = self.rows.get(*idx) {
+                    // 根据 x 判断是否在 [ ] 或箭头区域
+                    let row_rect = self
+                        .hit_regions
+                        .iter()
+                        .find(|r| r.id == HitId::ListRow(*idx))
+                        .map(|r| r.rect);
+                    if let Some(rect) = row_rect {
+                        let rel = x.saturating_sub(rect.x);
+                        if rel < 4 {
+                            Some(HitId::ListSel(*idx))
+                        } else if let Some(ListRow::Dir { depth, .. }) = self.rows.get(*idx) {
+                            let fold_start = 4 + (*depth as u16) * 2;
+                            if rel >= fold_start && rel < fold_start + 2 {
+                                Some(HitId::ListFold(*idx))
+                            } else {
+                                Some(HitId::ListRow(*idx))
+                            }
+                        } else {
+                            Some(HitId::ListRow(*idx))
+                        }
+                    } else {
+                        Some(HitId::ListRow(*idx))
+                    }
+                } else {
+                    None
+                }
+            }
+            Some(HitId::DetailFile(idx)) => Some(HitId::DetailFile(*idx)),
+            Some(HitId::DiffFile(idx)) => Some(HitId::DiffFile(*idx)),
+            Some(HitId::Toolbar(k)) => Some(HitId::Toolbar(k.clone())),
+            Some(HitId::DiffBtn(k)) => Some(HitId::DiffBtn(k)),
+            Some(HitId::ResultBtn(k)) => Some(HitId::ResultBtn(k)),
+            Some(HitId::HelpBtn(k)) => Some(HitId::HelpBtn(k)),
+            Some(HitId::PickerBtn(k)) => Some(HitId::PickerBtn(k.clone())),
+            Some(HitId::InputConfirm) => Some(HitId::InputConfirm),
+            Some(HitId::InputCancel) => Some(HitId::InputCancel),
+            Some(HitId::BatchBack) => Some(HitId::BatchBack),
+            Some(HitId::BatchItem(i)) => Some(HitId::BatchItem(*i)),
+            Some(HitId::ConfirmYes) => Some(HitId::ConfirmYes),
+            Some(HitId::ConfirmNo) => Some(HitId::ConfirmNo),
+            Some(HitId::PickerItem(i)) => Some(HitId::PickerItem(*i)),
+            Some(HitId::MenuItem(i)) => Some(HitId::MenuItem(*i)),
+            Some(HitId::Toast) => Some(HitId::Toast),
+            _ => None,
+        };
+        self.hover = new_hover;
+    }
+
+    fn handle_left_down(&mut self, x: u16, y: u16) {
+        // Toast 点击隐藏
+        if let Some(HitId::Toast) = self.hit_at(x, y) {
+            self.toast = None;
+            return;
+        }
+        // 菜单优先
+        if self.menu.is_some() {
+            let hit = self.hit_at(x, y);
+            let in_menu_box = self
+                .menu
+                .as_ref()
+                .map(|m| rect_contains(m.box_rect, x, y))
+                .unwrap_or(false);
+            if in_menu_box {
+                if let Some(HitId::MenuItem(idx)) = hit {
+                    if let Some(menu) = self.menu.as_mut() {
+                        if let Some(e) = menu.entries.get(idx) {
+                            if e.is_selectable() {
+                                menu.selected = idx;
+                            } else {
+                                return;
+                            }
+                        }
+                    }
+                    self.menu_confirm();
+                }
+                return;
+            }
+            let kind = self.menu.as_ref().map(|m| m.kind);
+            if kind == Some(MenuKind::Context) {
+                // 右键菜单外点击：如果是列表行/详情文件/Diff 文件则关闭并打开对应菜单；否则关闭
+                self.menu = None;
+                match hit {
+                    Some(HitId::ListRow(idx)) | Some(HitId::ListSel(idx)) | Some(HitId::ListFold(idx)) => {
+                        self.move_cursor_to(idx);
+                        self.maybe_load_cursor_remote();
+                        match self.current_row() {
+                            Some(ListRow::Repo { .. }) => self.open_repo_context(idx, x, y),
+                            Some(ListRow::Dir { .. }) => self.open_dir_context(idx, x, y),
+                            _ => {}
+                        }
+                    }
+                    Some(HitId::DetailFile(idx)) => self.open_detail_file_context(idx, x, y),
+                    Some(HitId::DiffFile(idx)) => self.open_diff_file_context(idx, x, y),
+                    _ => {}
+                }
+            } else {
+                self.menu = None;
+            }
+            return;
+        }
+        // Picker 优先
+        if self.picker.is_some() {
+            let hit = self.hit_at(x, y);
+            let in_box = self
+                .picker
+                .as_ref()
+                .map(|p| rect_contains(p.box_rect, x, y))
+                .unwrap_or(false);
+            if !in_box {
+                self.picker_cancel();
+                return;
+            }
+            match hit {
+                Some(HitId::PickerItem(idx)) => {
+                    let enabled = self
+                        .picker
+                        .as_ref()
+                        .and_then(|p| p.items.get(idx))
+                        .map(|it| !it.disabled)
+                        .unwrap_or(false);
+                    if enabled {
+                        if let Some(p) = self.picker.as_mut() {
+                            p.selected = idx;
+                        }
+                        self.picker_confirm();
+                    }
+                }
+                Some(HitId::PickerBtn(id)) => self.handle_picker_button(&id),
+                _ => {}
+            }
+            return;
+        }
+        // 输入框按钮
+        if self.input.is_some() {
+            match self.hit_at(x, y) {
+                Some(HitId::InputConfirm) => {
+                    self.submit_input();
+                }
+                Some(HitId::InputCancel) => {
+                    self.cancel_input();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.busy {
+            return;
+        }
+        // 滚动条拖拽
+        if let Some(HitId::ScrollBar(area)) = self.hit_at(x, y) {
+            self.scroll_drag = Some(area);
+            self.drag_scroll(area, y);
+            return;
+        }
+        let hit = self.hit_at(x, y);
+        match hit {
+            Some(HitId::Toolbar(key)) => {
+                if key == "more" {
+                    self.open_overflow_popup();
+                } else {
+                    self.dispatch_toolbar(&key);
+                }
+            }
+            Some(HitId::ListRow(idx)) => self.handle_list_row_click(idx, x, y, false),
+            Some(HitId::ListSel(idx)) => {
+                self.move_cursor_to(idx);
+                self.toggle_selection_current();
+                self.maybe_load_cursor_remote();
+            }
+            Some(HitId::ListFold(idx)) => {
+                self.move_cursor_to(idx);
+                if let Some(ListRow::Dir { dir, .. }) = self.current_row() {
+                    self.toggle_collapse_dir(&dir);
+                }
+                self.maybe_load_cursor_remote();
+            }
+            Some(HitId::DetailFile(idx)) => {
+                let Some(ListRow::Repo { repo, .. }) = self.current_row() else { return };
+                if let Some(file) = repo.changes.get(idx) {
+                    self.enter_diff_for(&repo.abs_path, Some(&file.path));
+                }
+            }
+            Some(HitId::DiffFile(idx)) => {
+                if let Some(diff) = self.diff.as_mut() {
+                    if idx < diff.files.len() {
+                        diff.selected = idx;
+                    }
+                }
+                self.load_selected_diff();
+            }
+            Some(HitId::DiffBtn(key)) => self.dispatch_diff_button(key),
+            Some(HitId::BatchBack) => {
+                self.mode = Mode::List;
+                self.show_toast("已取消", theme::MUTED);
+            }
+            Some(HitId::BatchItem(idx)) => {
+                if let Some(def) = actions().get(idx).cloned() {
+                    self.batch.selected = idx;
+                    self.trigger_batch_action(def);
+                }
+            }
+            Some(HitId::ConfirmYes) => self.confirm_yes(),
+            Some(HitId::ConfirmNo) => self.confirm_no(),
+            Some(HitId::ResultBtn(key)) => self.dispatch_result_button(key),
+            Some(HitId::HelpBtn(key)) => self.dispatch_help_button(key),
+            Some(HitId::PickerBtn(id)) => self.handle_picker_button(&id),
+            Some(HitId::PickerItem(idx)) => {
+                let enabled = self
+                    .picker
+                    .as_ref()
+                    .and_then(|p| p.items.get(idx))
+                    .map(|it| !it.disabled)
+                    .unwrap_or(false);
+                if enabled {
+                    if let Some(p) = self.picker.as_mut() {
+                        p.selected = idx;
+                    }
+                    self.picker_confirm();
+                }
+            }
+            Some(HitId::MenuItem(_)) => {}
+            Some(HitId::Toast) => self.toast = None,
+            _ => {}
+        }
+    }
+
+    fn handle_list_row_click(&mut self, idx: usize, x: u16, y: u16, right: bool) {
+        let _ = (x, y);
+        if right {
+            return;
+        }
+        let is_double = matches!(
+            &self.last_click,
+            Some((t, id)) if id == &HitId::ListRow(idx) && t.elapsed() < Duration::from_millis(400)
+        );
+        self.last_click = Some((Instant::now(), HitId::ListRow(idx)));
+        self.move_cursor_to(idx);
+        self.maybe_load_cursor_remote();
+        if is_double {
+            match self.current_row() {
+                Some(ListRow::Dir { dir, .. }) => {
+                    self.toggle_collapse_dir(&dir);
+                }
+                Some(ListRow::Repo { .. }) => {
+                    self.toggle_selection_current();
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn open_detail_file_context(&mut self, idx: usize, x: u16, y: u16) {
+        let Some(ListRow::Repo { repo, .. }) = self.current_row() else { return };
+        let Some(file) = repo.changes.get(idx).cloned() else { return };
+        self.open_file_context(repo, file, false, x, y);
+    }
+
+    fn open_diff_file_context(&mut self, idx: usize, x: u16, y: u16) {
+        let Some(diff) = self.diff.as_ref() else { return };
+        let Some(file) = diff.files.get(idx).cloned() else { return };
+        let repo = diff.repo.clone();
+        self.open_file_context(repo, file, true, x, y);
+    }
+
+    fn handle_right_down(&mut self, x: u16, y: u16) {
+        if self.menu.is_some() {
+            let in_box = self
+                .menu
+                .as_ref()
+                .map(|m| rect_contains(m.box_rect, x, y))
+                .unwrap_or(false);
+            if in_box {
+                // 菜单内右键：跟随指针重新定位
+                if let Some(menu) = self.menu.as_mut() {
+                    menu.x = x;
+                    menu.y = y;
+                }
+                return;
+            }
+            let hit = self.hit_at(x, y);
+            let kind = self.menu.as_ref().map(|m| m.kind);
+            if kind == Some(MenuKind::Context) {
+                self.menu = None;
+                match hit {
+                    Some(HitId::ListRow(idx)) | Some(HitId::ListSel(idx)) | Some(HitId::ListFold(idx)) => {
+                        self.move_cursor_to(idx);
+                        self.maybe_load_cursor_remote();
+                        match self.current_row() {
+                            Some(ListRow::Repo { .. }) => self.open_repo_context(idx, x, y),
+                            Some(ListRow::Dir { .. }) => self.open_dir_context(idx, x, y),
+                            _ => {}
+                        }
+                    }
+                    Some(HitId::DetailFile(idx)) => self.open_detail_file_context(idx, x, y),
+                    Some(HitId::DiffFile(idx)) => self.open_diff_file_context(idx, x, y),
+                    _ => {}
+                }
+            } else {
+                self.menu = None;
+            }
+            return;
+        }
+        if self.input.is_some() || self.busy {
+            return;
+        }
+        if self.picker.is_some() {
+            return;
+        }
+        let hit = self.hit_at(x, y);
+        match hit {
+            Some(HitId::ListRow(idx)) | Some(HitId::ListSel(idx)) | Some(HitId::ListFold(idx)) => {
+                if self.mode != Mode::List {
+                    return;
+                }
+                self.move_cursor_to(idx);
+                self.maybe_load_cursor_remote();
+                match self.current_row() {
+                    Some(ListRow::Repo { .. }) => self.open_repo_context(idx, x, y),
+                    Some(ListRow::Dir { .. }) => self.open_dir_context(idx, x, y),
+                    _ => {}
+                }
+            }
+            Some(HitId::DetailFile(idx)) => {
+                if self.mode == Mode::List {
+                    self.open_detail_file_context(idx, x, y);
+                }
+            }
+            Some(HitId::DiffFile(idx)) => {
+                if self.mode == Mode::Diff {
+                    self.open_diff_file_context(idx, x, y);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_scroll(&mut self, _x: u16, _y: u16, delta: isize) {
+        if self.menu.is_some() {
+            let dir = if delta < 0 { -1 } else { 1 };
+            self.menu_move(dir);
+            return;
+        }
+        if self.picker.is_some() {
+            let dir = if delta < 0 { -1 } else { 1 };
+            self.picker_move(dir);
+            return;
+        }
+        if self.input.is_some() {
+            return;
+        }
+        match self.mode {
+            Mode::List => {
+                if self.rows.is_empty() {
+                    return;
+                }
+                let max = self.rows.len().saturating_sub(self.list_view_h.max(1));
+                let next = (self.list_scroll as isize + delta).clamp(0, max as isize) as usize;
+                self.list_scroll = next;
+            }
+            Mode::Diff => self.diff_scroll_by(delta),
+            Mode::Result => self.result_scroll_by(delta),
+            Mode::Help => self.help_scroll_by(delta),
+            Mode::Batch => {
+                let total = actions().len();
+                if delta < 0 && self.batch.selected > 0 {
+                    self.batch.selected -= 1;
+                } else if delta > 0 && self.batch.selected + 1 < total {
+                    self.batch.selected += 1;
+                }
+                self.ensure_batch_visible(total);
+            }
+            _ => {}
+        }
+    }
+
+    fn drag_scroll(&mut self, area: ScrollArea, y: u16) {
+        let track = self
+            .hit_regions
+            .iter()
+            .find(|r| r.id == HitId::ScrollBar(area))
+            .map(|r| r.rect);
+        let Some(track) = track else { return };
+        if track.height <= 1 {
+            return;
+        }
+        let rel = y.saturating_sub(track.y).min(track.height - 1) as f32;
+        let ratio = rel / (track.height - 1) as f32;
+        match area {
+            ScrollArea::List => {
+                self.list_scroll = (ratio * self.list_max_scroll as f32).round() as usize;
+            }
+            ScrollArea::Diff => {
+                let next = (ratio * self.diff_max_scroll as f32).round() as usize;
+                if let Some(d) = self.diff.as_mut() {
+                    d.scroll = next;
+                }
+                self.diff_scroll = next;
+            }
+            ScrollArea::Result => {
+                self.result_scroll = (ratio * self.result_max_scroll as f32).round() as usize;
+            }
+            ScrollArea::Help => {
+                self.help_scroll = (ratio * self.help_max_scroll as f32).round() as usize;
+            }
+            ScrollArea::Batch => {
+                let total = actions().len();
+                let h = self.batch.view_h.max(1);
+                let max = total.saturating_sub(h);
+                self.batch.selected = (ratio * (total.saturating_sub(1)) as f32).round() as usize;
+                self.batch.scroll = (ratio * max as f32).round() as usize;
+            }
+            ScrollArea::Picker => {
+                if let Some(p) = self.picker.as_mut() {
+                    let max_scroll = p.scroll_max;
+                    p.scroll = (ratio * max_scroll as f32).round() as usize;
+                }
+            }
+            ScrollArea::Menu => {
+                if let Some(m) = self.menu.as_mut() {
+                    let max_scroll = m.entries.len().saturating_sub(m.visible_rows.max(1));
+                    m.scroll = (ratio * max_scroll as f32).round() as usize;
+                }
+            }
+        }
+    }
+
+    fn handle_picker_button(&mut self, id: &str) {
+        match id {
+            "refresh" => self.picker_refresh(),
+            "manual" => self.picker_manual_input(),
+            "cancel" => self.picker_cancel(),
+            "more" => self.picker_load_more(),
+            _ => {}
+        }
+    }
+
+    fn dispatch_diff_button(&mut self, key: &str) {
+        match key {
+            "back" => self.close_diff(),
+            "prev" => self.diff_move_file(-1),
+            "next" => self.diff_move_file(1),
+            "pgup" => self.diff_scroll_by(-((self.diff_view_h as isize * 85) / 100).max(1)),
+            "pgdn" => self.diff_scroll_by(((self.diff_view_h as isize * 85) / 100).max(1)),
+            "top" => self.diff_scroll_by(-(self.diff_max_scroll as isize)),
+            "bottom" => self.diff_scroll_by(self.diff_max_scroll as isize),
+            "more" => self.open_overflow_popup(),
+            _ => {}
+        }
+    }
+
+    fn open_overflow_popup_for_diff(&mut self) {
+        self.open_overflow_popup();
+    }
+
+    fn dispatch_result_button(&mut self, key: &str) {
+        match key {
+            "pgup" => self.result_scroll_by(-15),
+            "pgdn" => self.result_scroll_by(15),
+            "top" => self.result_scroll_by(-(self.result_max_scroll as isize)),
+            "bottom" => self.result_scroll_by(self.result_max_scroll as isize),
+            "back" => {
+                self.mode = Mode::List;
+                self.hover = None;
+            }
+            "more" => self.open_overflow_popup(),
+            _ => {}
+        }
+    }
+
+    fn dispatch_help_button(&mut self, key: &str) {
+        match key {
+            "close" => {
+                self.mode = Mode::List;
+                self.help_scroll = 0;
+            }
+            "pgup" => self.help_scroll_by(-12),
+            "pgdn" => self.help_scroll_by(12),
+            "top" => self.help_scroll_by(-(self.help_max_scroll as isize)),
+            "bottom" => self.help_scroll_by(self.help_max_scroll as isize),
+            "more" => self.open_overflow_popup(),
+            _ => {}
+        }
+    }
+}
+
+pub fn picker_target_summary(targets: &[RepoInfo]) -> String {
+    if targets.len() == 1 {
+        targets[0].path.clone()
+    } else {
+        format!("已勾选 {} 个仓库", targets.len())
+    }
+}
+
+fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len())
+}
+
+fn rect_contains(r: Rect, x: u16, y: u16) -> bool {
+    x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+}

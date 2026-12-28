@@ -1,9 +1,50 @@
 # repo-git-manager
 
-基于 [OpenTUI](https://opentui.com) (`@opentui/core`) 的 TUI 仓库批量管理工具。
-自动扫描目录树下所有 Git 仓库，以目录树形式集中查看状态、排序过滤、查看文件 Diff，并批量执行 Git 操作。
+TUI 仓库批量管理工具：自动扫描目录树下所有 Git 仓库，以目录树形式集中查看状态、排序过滤、查看文件 Diff、右键菜单、分支/提交选择器，并批量执行 Git 操作。
 
-## 运行
+## Rust 版（推荐，v0.8.0）
+
+为了把独立二进制从约 100 MB 精简到 10 MB 以内并提升跨设备兼容性，当前主实现已重写为 Rust（ratatui + crossterm），功能与原 OpenTUI 版对齐。
+
+- **Linux x86_64 静态二进制**：`dist/repo-git-manager`（约 **1.7 MB**，完全静态链接，不依赖 glibc/Bun/Node）
+- **Windows x86_64 二进制**：`dist/repo-git-manager.exe`（约 **732 KB**，PE32+，Windows 8+，需要本机安装 Git）
+- 源码：`rust/`；构建脚本：`rust/build.sh`
+
+```bash
+# 直接运行（位置参数 / -d / --dir / --root 均可，默认当前目录）
+./dist/repo-git-manager /path/to/projects
+./dist/repo-git-manager -d "~/projects" --ignore build --ignore dist
+
+# 重新构建
+cd rust
+rustup target add x86_64-unknown-linux-gnu
+./build.sh                     # 生成 Linux 静态二进制到 ../dist/repo-git-manager
+# Windows 交叉编译需安装 x86_64-w64-mingw32-gcc，脚本会自动检测并生成 ../dist/repo-git-manager.exe
+```
+
+兼容性说明：
+
+- Linux 静态二进制支持任意 x86_64 Linux（内核 3.2+），不依赖系统 glibc 版本；需要系统可执行 `git`。
+- Windows 二进制使用标准 `kernel32/msvcrt/user32` 及 Windows 8+ 系统 API，需要系统可执行 `git`（Git for Windows）；剪贴板使用系统 `clip` 命令。
+- 复制到其他设备只需拷贝对应单文件；跨平台路径处理已按 Windows 分隔符兼容（展示统一使用 `/`）。
+
+### Rust 版功能
+
+- 仓库树扫描（并行加载、状态进度、忽略目录、符号链接、嵌套仓库）、目录折叠/展开、目录作用域过滤
+- 键盘/鼠标全操作：点击/双击/右键菜单、工具栏自适应与 `更多 ▾`、输入框按钮、滚轮与滚动条拖动、悬停高亮、右下角 Toast
+- 过滤语法（多词 AND、`-词` 排除、`@dirty/@clean/@ahead/@behind/@error/@staged/@unstaged/@untracked/@selected`）
+- 排序（路径/状态/改动数/落后/领先/最近提交，升降序、下拉选择器）、仅改动切换、全折叠/全展开切换
+- 详情面板、文件 Diff 视图（行号/统计/二进制提示）、变更文件级右键菜单（查看/暂存/取消暂存/放弃/复制路径）
+- 右键上下文菜单（仓库行/目录行/文件行）：跟随鼠标、禁用原因、多选批量、危险操作确认、结果视图、操作后刷新
+- 批量 Git 操作：Fetch/Pull/Push/Status/Log/Add/Unstage/Commit/Stash/Pop/Discard/Clean/Checkout/Branch/Reset
+- 分支选择器与提交选择器（最近 10 条、加载更多、刷新、手动输入）
+- 帮助视图、结果视图、确认视图、批量菜单、Toast、窄屏自适应（<108 列上下布局、工具栏折叠）
+
+---
+
+以下为旧版 TypeScript + OpenTUI 实现（保留参考，源码位于 `src/`，构建产物约 100 MB）：
+
+## 旧版运行（TypeScript + OpenTUI）
 
 ```bash
 cd repo-git-manager
@@ -31,7 +72,7 @@ bun run start --version
 > 使用 Bun 运行（OpenTUI 0.9.x 要求 Bun >= 1.3.14）。`node` 需 >= 26.4。
 > 类型检查：`bun run check`。
 
-## 编译独立二进制
+## 旧版编译独立二进制（Bun，约 100 MB）
 
 ```bash
 bun run build

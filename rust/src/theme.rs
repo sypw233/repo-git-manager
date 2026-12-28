@@ -1,0 +1,26 @@
+use ratatui::style::Color;
+
+pub const BG: Color = Color::Rgb(0x0b, 0x10, 0x20);
+pub const PANEL: Color = Color::Rgb(0x11, 0x18, 0x27);
+pub const PANEL_ALT: Color = Color::Rgb(0x0d, 0x14, 0x24);
+pub const OVERLAY_BG: Color = Color::Rgb(0x0f, 0x17, 0x2a);
+pub const BORDER: Color = Color::Rgb(0x33, 0x41, 0x55);
+pub const ACCENT: Color = Color::Rgb(0x38, 0xbd, 0xf8);
+pub const TEXT: Color = Color::Rgb(0xcb, 0xd5, 0xe1);
+pub const BRIGHT: Color = Color::Rgb(0xf8, 0xfa, 0xfc);
+pub const MUTED: Color = Color::Rgb(0x64, 0x74, 0x8b);
+pub const DIM: Color = Color::Rgb(0x47, 0x55, 0x69);
+pub const GREEN: Color = Color::Rgb(0x4a, 0xde, 0x80);
+pub const YELLOW: Color = Color::Rgb(0xfa, 0xcc, 0x15);
+pub const RED: Color = Color::Rgb(0xf8, 0x71, 0x71);
+pub const MAGENTA: Color = Color::Rgb(0xc0, 0x84, 0xfc);
+pub const CURSOR_BG: Color = Color::Rgb(0x1e, 0x3a, 0x5f);
+pub const SELECTED_BG: Color = Color::Rgb(0x14, 0x32, 0x4a);
+pub const GROUP_FG: Color = Color::Rgb(0x7d, 0xd3, 0xfc);
+pub const BUTTON_BG: Color = Color::Rgb(0x1e, 0x29, 0x3b);
+pub const DANGER_BG: Color = Color::Rgb(0xb9, 0x1c, 0x1c);
+pub const HOVER_BG: Color = Color::Rgb(0x1c, 0x2f, 0x4a);
+pub const HOVER_BUTTON_BG: Color = Color::Rgb(0x2b, 0x4a, 0x6b);
+pub const HOVER_ACCENT_BG: Color = Color::Rgb(0x7d, 0xd3, 0xfc);
+pub const HOVER_DANGER_BG: Color = Color::Rgb(0xdc, 0x26, 0x26);
+pub const ACTIVE_TEXT: Color = Color::Rgb(0x04, 0x10, 0x1f);

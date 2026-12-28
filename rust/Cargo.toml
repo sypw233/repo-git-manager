@@ -1,0 +1,20 @@
+[package]
+name = "repo-git-manager"
+version = "0.8.0"
+edition = "2021"
+
+[[bin]]
+name = "repo-git-manager"
+path = "src/main.rs"
+
+[dependencies]
+ratatui = "0.29"
+crossterm = "0.28"
+unicode-width = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
