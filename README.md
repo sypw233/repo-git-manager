@@ -9,21 +9,41 @@
 cd repo-git-manager
 bun install
 
-# 扫描当前目录
+# 扫描当前目录（不传目录参数时默认使用当前工作目录）
 bun run start
 
-# 指定根目录
+# 指定根目录（位置参数 / -d / --dir / --root 均可）
 bun run start /path/to/projects
+bun run start --dir ../projects
+bun run start -d "~/projects"
 
 # 忽略额外目录（可重复）
 bun run start /path/to/projects --ignore build --ignore dist
 
-# 或用环境变量
+# 或用环境变量（命令行目录参数优先级更高）
 REPO_MANAGER_ROOT=/path/to/projects bun run start
+
+# 查看帮助 / 版本
+bun run start --help
+bun run start --version
 ```
 
 > 使用 Bun 运行（OpenTUI 0.9.x 要求 Bun >= 1.3.14）。`node` 需 >= 26.4。
 > 类型检查：`bun run check`。
+
+## 编译独立二进制
+
+```bash
+bun run build
+# 产物：dist/repo-git-manager（x86_64 Linux ELF，约 100 MB，单文件无需安装 Bun/依赖）
+./dist/repo-git-manager                  # 默认扫描当前目录
+./dist/repo-git-manager /path/to/projects
+./dist/repo-git-manager --dir ~/projects --ignore build
+```
+
+- 使用 `build.ts` + `Bun.build({ compile })`，开启 `--minify`、关闭运行时自动加载 `.env` / `bunfig.toml`。
+- 通过构建插件剔除未使用的资源：musl 版 `libopentui.so`（Linux glibc 下重复嵌入，约 9 MB）、OpenTUI 内置 tree-sitter 语法高亮 wasm/scm 与 parser worker（约 5 MB），体积从约 114 MB 降至约 100 MB（其中 Bun 运行时本身约 89 MB，`libopentui.so` 约 9 MB）。
+- 产物已加入 `.gitignore`，不入库；需要时执行 `bun run build` 重新生成。
 
 ## 功能
 
@@ -138,11 +158,17 @@ repo-git-manager/
 │       ├── detail.ts        # 详情面板（仓库/目录，变更文件可点击/右键）
 │       ├── diff.ts          # Diff 视图
 │       └── overlays.ts      # 批量菜单 / 输入栏 / 确认 / 结果视图 / 帮助
+├── build.ts                 # 单文件二进制构建脚本（插件裁剪未用资源）
+├── build/
+│   └── empty-asset.bin      # 构建用空资源占位文件
 ├── package.json
 └── tsconfig.json
 ```
 
 ## 已知限制
+
+- 二进制产物约 100 MB，主要来自 Bun 运行时（约 89 MB）与 OpenTUI 原生库 `libopentui.so`（约 9 MB），已通过构建插件去除重复/未用资源
+- 仅构建 Linux x86_64 glibc 版本；musl / arm64 需在对应环境调整 `build.ts` 与 `compile.target`
 
 - 批量操作按仓库顺序串行执行 `git` 子进程（并发池按操作类型限制并发度 6–12），网络类操作耗时取决于各仓库远端
 - 结果视图为纯文本，超大输出（数千行）仅保留在内存中

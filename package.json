@@ -1,11 +1,12 @@
 {
   "name": "repo-git-manager",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "type": "module",
   "scripts": {
     "start": "bun run src/main.ts",
     "dev": "bun run --watch src/main.ts",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "build": "bun run build.ts"
   },
   "dependencies": {
     "@opentui/core": "^0.9.19"
