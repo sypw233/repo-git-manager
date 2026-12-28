@@ -129,6 +129,8 @@ export class PopupMenuView {
             event.stopPropagation()
           }
         },
+        onMouseOver: () => this.setSelected(this.scrollTop + rowIndex),
+        onMouseMove: () => this.setSelected(this.scrollTop + rowIndex),
         onMouseDown: (event) => {
           if (event.button === 0) this.chooseIndex(this.scrollTop + rowIndex)
         },

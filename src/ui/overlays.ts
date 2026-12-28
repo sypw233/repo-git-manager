@@ -12,6 +12,7 @@ import {
 import { actionCommand, type ActionDef } from "../core/actions"
 import type { BatchResult, RepoInfo } from "../types"
 import { ResponsiveButtonBar, type ButtonDef } from "./chrome"
+import { attachHover, type HoverBinding } from "./hover"
 import { THEME } from "./theme"
 import { displayWidth, padDisplay } from "./text"
 
@@ -34,6 +35,8 @@ export class BatchMenuView {
   private actionRows: TextRenderable[] = []
   private back: TextRenderable
   private renderer: CliRenderer
+  private items: BatchMenuItem[] = []
+  private hoveredIndex = -1
 
   constructor(renderer: CliRenderer, private handlers: BatchMenuHandlers) {
     this.renderer = renderer
@@ -85,6 +88,12 @@ export class BatchMenuView {
       selectable: false,
       width: "100%",
       marginTop: 1,
+      onMouseOver: () => {
+        this.back.bg = THEME.hoverBg
+      },
+      onMouseOut: () => {
+        this.back.bg = THEME.overlayBg
+      },
       onMouseDown: (event) => {
         if (event.button === 0) this.handlers.onBack()
       },
@@ -94,6 +103,9 @@ export class BatchMenuView {
   }
 
   show(items: BatchMenuItem[], targets: RepoInfo[], selectionCount: number, currentLabel: string): void {
+    this.items = items
+    this.hoveredIndex = -1
+    this.back.bg = THEME.overlayBg
     this.header.content = new StyledText([
       fg(THEME.muted)(" 目标: "),
       fg(THEME.accent)(bold(`${targets.length} 个仓库`)),
@@ -109,12 +121,15 @@ export class BatchMenuView {
       const { action } = item
       const row = new TextRenderable(this.renderer, {
         id: `batch-action-${index}`,
-        content: this.formatAction(item),
+        content: this.formatAction(item, false),
         fg: item.enabled ? THEME.text : THEME.muted,
         bg: THEME.overlayBg,
         selectable: false,
         width: "100%",
         marginTop: index === 0 ? 1 : 0,
+        onMouseOver: () => this.setHoveredAction(index),
+        onMouseMove: () => this.setHoveredAction(index),
+        onMouseOut: () => this.clearHoveredAction(index),
         onMouseDown: (event) => {
           if (event.button === 0 && item.enabled) this.handlers.onSelect(action)
         },
@@ -129,12 +144,37 @@ export class BatchMenuView {
     this.box.visible = false
   }
 
-  private formatAction(item: BatchMenuItem): StyledText {
+  private setHoveredAction(index: number): void {
+    const item = this.items[index]
+    if (!item?.enabled || this.hoveredIndex === index) return
+    const prev = this.hoveredIndex
+    this.hoveredIndex = index
+    if (prev >= 0) this.paintActionRow(prev)
+    this.paintActionRow(index)
+  }
+
+  private clearHoveredAction(index: number): void {
+    if (this.hoveredIndex !== index) return
+    this.hoveredIndex = -1
+    this.paintActionRow(index)
+  }
+
+  private paintActionRow(index: number): void {
+    const item = this.items[index]
+    const el = this.actionRows[index]
+    if (!item || !el) return
+    const hovered = index === this.hoveredIndex && item.enabled
+    el.content = this.formatAction(item, hovered)
+    el.bg = hovered ? THEME.hoverBg : THEME.overlayBg
+  }
+
+  private formatAction(item: BatchMenuItem, hovered: boolean): StyledText {
     const { action } = item
+    const active = hovered && item.enabled
     const chunks: TextChunk[] = [
       fg(item.enabled ? THEME.accent : THEME.dim)(` [${action.key}]`.padEnd(6)),
       bold(fg(item.enabled ? THEME.bright : THEME.muted)(padDisplay(action.title, 14))),
-      fg(item.enabled ? THEME.muted : THEME.dim)(action.description),
+      fg(item.enabled ? (active ? THEME.text : THEME.muted) : THEME.dim)(action.description),
     ]
     if (!item.enabled) {
       chunks.push(fg(THEME.yellow)(`  ✕ ${item.reason ?? "不可用"}`))
@@ -151,6 +191,7 @@ export class BatchMenuView {
       el.destroy()
     }
     this.actionRows = []
+    this.hoveredIndex = -1
   }
 }
 
@@ -244,6 +285,7 @@ export class ResultView {
 
   show(title: string, results: BatchResult[]): void {
     this.setWidth(this.renderer.terminalWidth)
+    this.toolbar.resetHover()
     const ok = results.filter((result) => result.ok && !result.skipped).length
     const fail = results.filter((result) => !result.ok && !result.skipped).length
     const skipped = results.filter((result) => result.skipped).length
@@ -343,6 +385,8 @@ export class ConfirmView {
   private text: TextRenderable
   private yesButton: TextRenderable
   private noButton: TextRenderable
+  private yesHover: HoverBinding
+  private noHover: HoverBinding
 
   constructor(renderer: CliRenderer, handlers: ConfirmHandlers) {
     this.box = new BoxRenderable(renderer, {
@@ -388,6 +432,11 @@ export class ConfirmView {
         if (event.button === 0) handlers.onConfirm()
       },
     })
+    this.yesHover = attachHover(
+      this.yesButton,
+      { fg: THEME.bright, bg: THEME.dangerBg },
+      { fg: THEME.bright, bg: THEME.hoverDangerBg },
+    )
     this.noButton = new TextRenderable(renderer, {
       id: "confirm-no",
       content: "",
@@ -399,6 +448,11 @@ export class ConfirmView {
         if (event.button === 0) handlers.onCancel()
       },
     })
+    this.noHover = attachHover(
+      this.noButton,
+      { fg: THEME.bright, bg: THEME.buttonBg },
+      { fg: THEME.bright, bg: THEME.hoverButtonBg },
+    )
     buttons.add(this.yesButton)
     buttons.add(this.noButton)
     this.box.add(this.text)
@@ -425,10 +479,14 @@ export class ConfirmView {
   }
 
   open(): void {
+    this.yesHover.reset()
+    this.noHover.reset()
     this.box.visible = true
   }
 
   close(): void {
+    this.yesHover.reset()
+    this.noHover.reset()
     this.box.visible = false
   }
 }
@@ -441,6 +499,8 @@ export class InputBar {
   private labelText: TextRenderable
   private confirmButton: TextRenderable
   private cancelButton: TextRenderable
+  private confirmHover: HoverBinding
+  private cancelHover: HoverBinding
   private focusToken = 0
 
   constructor(renderer: CliRenderer) {
@@ -493,6 +553,11 @@ export class InputBar {
         if (event.button === 0) this.onConfirm?.()
       },
     })
+    this.confirmHover = attachHover(
+      this.confirmButton,
+      { fg: THEME.bright, bg: THEME.accent },
+      { fg: "#04101f", bg: THEME.hoverAccentBg },
+    )
     this.cancelButton = new TextRenderable(renderer, {
       id: "input-cancel",
       content: " 取消 Esc ",
@@ -507,6 +572,11 @@ export class InputBar {
         if (event.button === 0) this.onCancel?.()
       },
     })
+    this.cancelHover = attachHover(
+      this.cancelButton,
+      { fg: THEME.text, bg: THEME.buttonBg },
+      { fg: THEME.bright, bg: THEME.hoverButtonBg },
+    )
     this.box.add(this.labelText)
     this.box.add(this.input)
     this.box.add(this.confirmButton)
@@ -532,6 +602,8 @@ export class InputBar {
     this.cancelButton.content = ` ${cancelLabel} `
     this.input.placeholder = placeholder
     this.input.value = initial
+    this.confirmHover.reset()
+    this.cancelHover.reset()
     this.box.visible = true
     const token = ++this.focusToken
     setTimeout(() => {
@@ -703,6 +775,7 @@ export class HelpView {
 
   open(): void {
     this.box.visible = true
+    this.toolbar.resetHover()
     this.setWidth(this.renderer.terminalWidth)
     this.scroll.scrollTo(0)
   }

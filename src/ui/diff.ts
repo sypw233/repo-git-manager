@@ -41,6 +41,7 @@ export class DiffView {
   private repo: RepoInfo | null = null
   private files: ChangedFile[] = []
   private selected = 0
+  private hoveredFile = -1
   private cache = new Map<string, FileDiff>()
   private loadingKey: string | null = null
   private loadSeq = 0
@@ -201,7 +202,9 @@ export class DiffView {
     this.loadingKey = null
     this.repo = repo
     this.files = [...repo.changes]
+    this.hoveredFile = -1
     this.box.visible = true
+    this.toolbar.resetHover()
     this.setWidth(this.renderer.terminalWidth)
     this.buildFileList()
     if (this.files.length === 0) {
@@ -290,6 +293,7 @@ export class DiffView {
       el.destroy()
     }
     this.fileEls = []
+    this.hoveredFile = -1
     this.leftBox.title = ` 变更文件 (${this.files.length}) `
     for (let i = 0; i < this.files.length; i++) {
       const el = new TextRenderable(this.renderer, {
@@ -299,6 +303,9 @@ export class DiffView {
         bg: THEME.panel,
         selectable: false,
         wrapMode: "none",
+        onMouseOver: () => this.setHoveredFile(i),
+        onMouseMove: () => this.setHoveredFile(i),
+        onMouseOut: () => this.clearHoveredFile(i),
         onMouseDown: (event) => {
           if (event.button === 0) void this.selectFile(i)
           else if (event.button === 2 && this.repo) this.onFileContextMenu?.(this.repo, i, event.x, event.y)
@@ -311,21 +318,39 @@ export class DiffView {
     this.paintFileList()
   }
 
+  private setHoveredFile(index: number): void {
+    if (this.hoveredFile === index) return
+    const prev = this.hoveredFile
+    this.hoveredFile = index
+    if (prev >= 0) this.paintFileRow(prev)
+    this.paintFileRow(index)
+  }
+
+  private clearHoveredFile(index: number): void {
+    if (this.hoveredFile !== index) return
+    this.hoveredFile = -1
+    this.paintFileRow(index)
+  }
+
   private paintFileList(): void {
-    for (let i = 0; i < this.files.length; i++) {
-      const file = this.files[i]!
-      const el = this.fileEls[i]
-      if (!el) continue
-      const isCursor = i === this.selected
-      const rowBg = isCursor ? THEME.cursorBg : THEME.panel
-      const pathText = padDisplay(truncateDisplay(file.path, this.innerFileWidth), this.innerFileWidth)
-      el.content = new StyledText([
-        fg(isCursor ? THEME.accent : THEME.dim)(` ${isCursor ? "▸" : " "} `),
-        fg(xyColor(file.xy))(file.xy.padEnd(3)),
-        fg(isCursor ? THEME.bright : THEME.text)(pathText),
-      ])
-      el.bg = rowBg
-    }
+    for (let i = 0; i < this.files.length; i++) this.paintFileRow(i)
+  }
+
+  private paintFileRow(index: number): void {
+    const file = this.files[index]
+    const el = this.fileEls[index]
+    if (!file || !el) return
+    const isCursor = index === this.selected
+    const isHovered = index === this.hoveredFile
+    const rowBg = isCursor ? THEME.cursorBg : isHovered ? THEME.hoverBg : THEME.panel
+    const pathText = padDisplay(truncateDisplay(file.path, this.innerFileWidth), this.innerFileWidth)
+    const marker = isCursor ? "▸" : isHovered ? "›" : " "
+    el.content = new StyledText([
+      fg(isCursor || isHovered ? THEME.accent : THEME.dim)(` ${marker} `),
+      fg(xyColor(file.xy))(file.xy.padEnd(3)),
+      fg(isCursor || isHovered ? THEME.bright : THEME.text)(pathText),
+    ])
+    el.bg = rowBg
   }
 
   private renderDiff(diff: FileDiff): void {

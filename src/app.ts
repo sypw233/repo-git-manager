@@ -507,6 +507,7 @@ export class App {
     const width = Math.max(24, Math.min(Math.max(24, termW - 4), contentW + 4))
     const x = Math.max(1, Math.min(anchorX, Math.max(1, termW - width - 1)))
     this.popupKind = kind
+    this.toast.hide()
     this.popup.open({ title, items, x, y, width, selectedIndex })
     this.updateToolbar()
     this.setHints(POPUP_HINT)
@@ -894,6 +895,7 @@ export class App {
 
   private enterDiff(repo: RepoInfo, fileIndex = 0): void {
     if (this.popup.isOpen) this.closePopup()
+    this.toast.hide()
     this.mode = "diff"
     this.listView.box.visible = false
     this.detailView.box.visible = false
@@ -942,6 +944,7 @@ export class App {
 
   private openHelp(): void {
     if (this.popup.isOpen) this.closePopup()
+    this.toast.hide()
     this.mode = "help"
     this.body.visible = false
     this.helpView.open()
@@ -1117,6 +1120,7 @@ export class App {
     if (this.popup.isOpen) this.closePopup()
     if (this.contextMenu.isOpen) this.contextMenu.close()
     this.contextSeq++
+    this.toast.hide()
     this.contextMenu.open({ title, summary, items, x, y })
     this.setHints(HINTS.context)
   }
@@ -1398,6 +1402,7 @@ export class App {
     if (!file) return
     if (this.busy || this.inputBar.isOpen || this.popup.isOpen) return
     this.contextSeq++
+    this.toast.hide()
     if (this.popup.isOpen) this.closePopup()
     if (this.contextMenu.isOpen) this.contextMenu.close()
     const fromDiff = this.mode === "diff"
@@ -1574,6 +1579,7 @@ export class App {
     this.actionTargets = targets
     this.actionOrigin = origin
     this.mode = "picker"
+    this.toast.hide()
     this.pickerView.open({
       title: "切换分支",
       summary: `目标：${this.targetSummary(targets)} · 正在读取 ${primary.path} 的分支…`,
@@ -1630,6 +1636,7 @@ export class App {
       hasMore: false,
       loadingMore: true,
     }
+    this.toast.hide()
     this.pickerView.open({
       title: "重置到提交",
       summary: `目标：${this.targetSummary(targets)} · 正在读取 ${primary.path} 的最近提交…`,
@@ -1817,6 +1824,7 @@ export class App {
   private openFilter(): void {
     if (this.popup.isOpen) this.closePopup()
     this.contextSeq++
+    this.toast.hide()
     this.inputKind = "filter"
     this.inputBar.open(
       "过滤",
@@ -1831,6 +1839,7 @@ export class App {
   private openBatchMenu(): void {
     if (this.popup.isOpen) this.closePopup()
     this.contextSeq++
+    this.toast.hide()
     const targets = this.targetsForCurrent()
     if (targets.length === 0) {
       this.setStatus("没有目标仓库", THEME.red)
@@ -1902,6 +1911,7 @@ export class App {
 
   private openPrompt(action: ActionDef, targets: RepoInfo[], origin: FlowOrigin): void {
     if (!action.prompt) return
+    this.toast.hide()
     this.actionTargets = targets
     this.actionOrigin = origin
     this.promptAction = action
@@ -1921,6 +1931,7 @@ export class App {
           : "list"
     this.contextMenu.close()
     this.pickerView.close()
+    this.toast.hide()
     this.confirmView.show(this.pending.action, this.pending.arg, this.pending.targets)
     this.mode = "confirm"
     this.batchView.close()

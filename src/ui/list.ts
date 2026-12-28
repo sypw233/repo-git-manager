@@ -49,6 +49,8 @@ export class RepoListView {
   private boxWidth: number
   private selection: Set<string>
   private lastClick: { key: string; at: number } | null = null
+  private hoveredIndex = -1
+  private hoverPart: "checkbox" | "fold" | null = null
 
   constructor(
     private renderer: CliRenderer,
@@ -130,9 +132,15 @@ export class RepoListView {
     const sameKeys =
       rows.length === this.rowKeys.length && rows.every((row, index) => row.key === this.rowKeys[index])
     this.rows = rows
+    if (this.hoveredIndex >= rows.length) {
+      this.hoveredIndex = -1
+      this.hoverPart = null
+    }
 
     if (!sameKeys) {
       this.rowKeys = rows.map((row) => row.key)
+      this.hoveredIndex = -1
+      this.hoverPart = null
       this.clearElements()
       this.innerWidth = this.computeInnerWidth()
       for (let i = 0; i < rows.length; i++) {
@@ -147,6 +155,9 @@ export class RepoListView {
             if (event.button === 0) this.handleRowMouseDown(i, event.x)
             else if (event.button === 2) this.onRowContextMenu?.(i, event.x, event.y)
           },
+          onMouseOver: (event) => this.updateHover(i, event.x),
+          onMouseMove: (event) => this.updateHover(i, event.x),
+          onMouseOut: () => this.clearHover(i),
         })
         this.elements.push(el)
         this.scroll.add(el)
@@ -246,6 +257,34 @@ export class RepoListView {
     this.onRowClick?.(index, "cursor")
   }
 
+  private updateHover(index: number, x?: number): void {
+    const row = this.rows[index]
+    if (!row) return
+    let part: "checkbox" | "fold" | null = null
+    if (x !== undefined) {
+      const el = this.elements[index]
+      const relX = x - (el?.screenX ?? 1)
+      if (relX >= 0 && relX < SEL_W) part = "checkbox"
+      else if (row.kind === "dir") {
+        const arrowCol = SEL_W + row.depth * 2
+        if (relX >= arrowCol && relX < arrowCol + 2) part = "fold"
+      }
+    }
+    if (this.hoveredIndex === index && this.hoverPart === part) return
+    const prev = this.hoveredIndex
+    this.hoveredIndex = index
+    this.hoverPart = part
+    if (prev !== index && prev >= 0) this.paintRow(prev)
+    this.paintRow(index)
+  }
+
+  private clearHover(index: number): void {
+    if (this.hoveredIndex !== index) return
+    this.hoveredIndex = -1
+    this.hoverPart = null
+    this.paintRow(index)
+  }
+
   private rowSelected(row: ListRow): boolean {
     if (row.kind === "repo") return this.selection.has(row.repo.absPath)
     return row.repos.length > 0 && row.repos.every((repo) => this.selection.has(repo.absPath))
@@ -256,9 +295,10 @@ export class RepoListView {
     const el = this.elements[index]
     if (!row || !el) return
     const isCursor = index === this.cursor
+    const isHovered = index === this.hoveredIndex
     const isSelected = this.rowSelected(row)
     el.content = this.buildRow(row, index)
-    el.bg = isCursor ? THEME.cursorBg : isSelected ? THEME.selectedBg : THEME.panel
+    el.bg = isCursor ? THEME.cursorBg : isHovered ? THEME.hoverBg : isSelected ? THEME.selectedBg : THEME.panel
   }
 
   private scrollToCursor(): void {
@@ -278,14 +318,23 @@ export class RepoListView {
 
   private buildRow(row: ListRow, index: number): StyledText {
     const isCursor = index === this.cursor
+    const isHovered = index === this.hoveredIndex
+    const hoverPart = isHovered ? this.hoverPart : null
     const width = this.innerWidth
 
     if (row.kind === "dir") {
       const allSelected = this.rowSelected(row)
       const selectedCount = row.repos.filter((repo) => this.selection.has(repo.absPath)).length
-      const rowBg = isCursor ? THEME.cursorBg : allSelected ? THEME.selectedBg : undefined
+      const rowBg = isCursor ? THEME.cursorBg : isHovered ? THEME.hoverBg : allSelected ? THEME.selectedBg : undefined
       const marker = allSelected ? "[x] " : selectedCount > 0 ? "[-] " : "[ ] "
-      const markerColor = allSelected ? THEME.accent : selectedCount > 0 ? THEME.yellow : THEME.dim
+      const markerColor =
+        hoverPart === "checkbox"
+          ? THEME.bright
+          : allSelected
+            ? THEME.accent
+            : selectedCount > 0
+              ? THEME.yellow
+              : THEME.dim
       const dirtyCount = row.repos.filter((repo) => repo.dirty || repo.error).length
       const arrow = row.collapsed ? "▸" : "▾"
       let label = `${arrow} ${row.label}  (${row.repos.length})`
@@ -293,18 +342,18 @@ export class RepoListView {
       if (selectedCount > 0) label += `  ✓${selectedCount}`
       const indent = "  ".repeat(row.depth)
       const text = padDisplay(truncateDisplay(indent + label, width - SEL_W), width - SEL_W)
-      const arrowColor = row.collapsed ? THEME.yellow : THEME.accent
+      const arrowColor = hoverPart === "fold" ? THEME.bright : row.collapsed ? THEME.yellow : THEME.accent
       return new StyledText([
         chunk(marker, markerColor, rowBg),
         chunk(indent, THEME.dim, rowBg),
         chunk(arrow, arrowColor, rowBg),
-        chunk(text.slice(indent.length + 1), isCursor ? THEME.bright : THEME.groupFg, rowBg),
+        chunk(text.slice(indent.length + 1), isCursor || isHovered ? THEME.bright : THEME.groupFg, rowBg),
       ])
     }
 
     const repo = row.repo
     const selected = this.selection.has(repo.absPath)
-    const rowBg = isCursor ? THEME.cursorBg : selected ? THEME.selectedBg : undefined
+    const rowBg = isCursor ? THEME.cursorBg : isHovered ? THEME.hoverBg : selected ? THEME.selectedBg : undefined
     const indent = "  ".repeat(row.depth)
 
     const marker = selected ? "[x] " : "[ ] "
@@ -320,15 +369,16 @@ export class RepoListView {
     const syncText = syncW > 0 ? padDisplay(truncateDisplay(syncLabel(repo), syncW), syncW, "right") : ""
 
     let pathColor: string = THEME.text
-    if (isCursor || selected) pathColor = THEME.bright
+    if (isCursor || isHovered || selected) pathColor = THEME.bright
     if (repo.error) pathColor = THEME.red
 
     const branchColor = repo.error ? THEME.red : THEME.magenta
     const changeCount = repo.staged + repo.unstaged + repo.untracked
     const syncColor = repo.behind > 0 ? THEME.red : repo.ahead > 0 ? THEME.green : repo.dirty && changeCount > 0 ? THEME.yellow : THEME.muted
+    const markerColor = hoverPart === "checkbox" ? THEME.bright : selected ? THEME.accent : THEME.dim
 
     const chunks: TextChunk[] = [
-      chunk(marker, selected ? THEME.accent : THEME.dim, rowBg),
+      chunk(marker, markerColor, rowBg),
       chunk(indent, THEME.dim, rowBg),
       chunk(dot, dotColor, rowBg),
       chunk(pathText, pathColor, rowBg),

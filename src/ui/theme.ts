@@ -18,4 +18,8 @@ export const THEME = {
   groupFg: "#7dd3fc",
   buttonBg: "#1e293b",
   dangerBg: "#b91c1c",
+  hoverBg: "#1c2f4a",
+  hoverButtonBg: "#2b4a6b",
+  hoverAccentBg: "#7dd3fc",
+  hoverDangerBg: "#dc2626",
 } as const

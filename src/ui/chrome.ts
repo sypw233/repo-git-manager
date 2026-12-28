@@ -1,6 +1,7 @@
 import { BoxRenderable, TextRenderable, type CliRenderer, type StyledText } from "@opentui/core"
 import { THEME } from "./theme"
 import { displayWidth, truncateDisplay } from "./text"
+import { attachHover, type HoverBinding } from "./hover"
 
 export class HeaderBar {
   readonly box: BoxRenderable
@@ -144,6 +145,7 @@ export interface ButtonDef {
 export class ButtonBar {
   readonly box: BoxRenderable
   private buttons: TextRenderable[] = []
+  private hovers: HoverBinding[] = []
   private renderer: CliRenderer
   private barBg: string
 
@@ -171,12 +173,15 @@ export class ButtonBar {
       el.destroy()
     }
     this.buttons = []
+    this.hovers = []
     buttons.forEach((def, index) => {
+      const fgColor = def.fg ?? THEME.accent
+      const bgColor = def.bg ?? THEME.buttonBg
       const el = new TextRenderable(this.renderer, {
         id: `${this.box.id}-btn-${index}`,
         content: ` ${def.label} `,
-        fg: def.fg ?? THEME.accent,
-        bg: def.bg ?? THEME.buttonBg,
+        fg: fgColor,
+        bg: bgColor,
         selectable: false,
         wrapMode: "none",
         height: 1,
@@ -186,9 +191,20 @@ export class ButtonBar {
           if (event.button === 0) def.onClick()
         },
       })
+      this.hovers.push(
+        attachHover(
+          el,
+          { fg: fgColor, bg: bgColor },
+          { fg: THEME.bright, bg: THEME.hoverButtonBg },
+        ),
+      )
       this.buttons.push(el)
       this.box.add(el)
     })
+  }
+
+  resetHover(): void {
+    for (const binding of this.hovers) binding.reset()
   }
 }
 
@@ -213,6 +229,7 @@ export class ResponsiveButtonBar {
   private width: number
   private defs: ButtonDef[] = []
   private children: (BoxRenderable | TextRenderable)[] = []
+  private hovers: HoverBinding[] = []
   private positions = new Map<string, { x: number; width: number }>()
 
   constructor(renderer: CliRenderer, private opts: ResponsiveButtonBarOptions) {
@@ -251,6 +268,10 @@ export class ResponsiveButtonBar {
     return this.positions.get(id)?.width
   }
 
+  resetHover(): void {
+    for (const binding of this.hovers) binding.reset()
+  }
+
   private itemWidth(label: string): number {
     return displayWidth(label) + 2
   }
@@ -261,16 +282,21 @@ export class ResponsiveButtonBar {
       el.destroy()
     }
     this.children = []
+    this.hovers = []
     this.positions.clear()
   }
 
   private addButton(def: ButtonDef, id: string, marginRight: number): TextRenderable {
     const active = def.active === true
+    const normalFg = active ? "#04101f" : def.danger ? THEME.bright : THEME.text
+    const normalBg = active ? THEME.accent : def.danger ? THEME.dangerBg : def.bg ?? THEME.buttonBg
+    const hoverFg = active ? "#04101f" : THEME.bright
+    const hoverBg = active ? THEME.hoverAccentBg : def.danger ? THEME.hoverDangerBg : THEME.hoverButtonBg
     const el = new TextRenderable(this.renderer, {
       id: `${this.box.id}-${id}`,
       content: ` ${def.label} `,
-      fg: active ? "#04101f" : def.danger ? THEME.bright : THEME.text,
-      bg: active ? THEME.accent : def.danger ? THEME.dangerBg : def.bg ?? THEME.buttonBg,
+      fg: normalFg,
+      bg: normalBg,
       selectable: false,
       wrapMode: "none",
       height: 1,
@@ -280,6 +306,7 @@ export class ResponsiveButtonBar {
         if (event.button === 0) def.onClick()
       },
     })
+    this.hovers.push(attachHover(el, { fg: normalFg, bg: normalBg }, { fg: hoverFg, bg: hoverBg }))
     this.children.push(el)
     return el
   }

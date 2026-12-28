@@ -11,6 +11,7 @@ import {
 } from "@opentui/core"
 import { THEME } from "./theme"
 import { displayWidth, fitDisplay } from "./text"
+import { attachHover } from "./hover"
 
 export interface PickerItem {
   id: string
@@ -308,11 +309,15 @@ export class PickerView {
     this.buttons = buttons
     this.clearButtons()
     buttons.forEach((button, index) => {
+      const normalFg = button.primary ? "#04101f" : THEME.bright
+      const normalBg = button.primary ? THEME.accent : button.danger ? THEME.dangerBg : THEME.buttonBg
+      const hoverFg = button.primary ? "#04101f" : THEME.bright
+      const hoverBg = button.primary ? THEME.hoverAccentBg : button.danger ? THEME.hoverDangerBg : THEME.hoverButtonBg
       const el = new TextRenderable(this.renderer, {
         id: `picker-btn-${button.id || index}`,
         content: ` ${button.label} `,
-        fg: button.primary ? "#04101f" : THEME.bright,
-        bg: button.primary ? THEME.accent : button.danger ? THEME.dangerBg : THEME.buttonBg,
+        fg: normalFg,
+        bg: normalBg,
         selectable: false,
         wrapMode: "none",
         height: 1,
@@ -322,6 +327,7 @@ export class PickerView {
           if (event.button === 0) button.onClick()
         },
       })
+      attachHover(el, { fg: normalFg, bg: normalBg }, { fg: hoverFg, bg: hoverBg })
       this.buttonEls.push(el)
       this.buttonBar.add(el)
     })
@@ -363,6 +369,7 @@ export class PickerView {
         height: 1,
         width: this.innerWidth,
         onMouseScroll: (event) => this.handleRowWheel(event),
+        onMouseOver: () => this.setSelected(index),
         onMouseMove: () => this.setSelected(index),
         onMouseDown: (event) => {
           if (event.button === 0 && !item.disabled) {

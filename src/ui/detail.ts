@@ -209,19 +209,25 @@ export class DetailView {
     for (let i = 0; i < files.length; i++) {
       const file = files[i]!
       const color = file.xy === "??" ? THEME.muted : file.xy[0] !== "." ? THEME.green : THEME.yellow
-      const label = truncateDisplay(` ${file.xy.padEnd(3)}${file.path}`, Math.max(10, this.innerWidth))
+      const maxLabel = Math.max(10, this.innerWidth)
+      const label = truncateDisplay(` ${file.xy.padEnd(3)}${file.path}`, maxLabel)
+      const hoverLabel = truncateDisplay(`▸${file.xy.padEnd(3)}${file.path}`, maxLabel)
+      const normalContent = new StyledText([fg(color)(label)])
+      const hoverContent = new StyledText([fg(THEME.accent)("▸"), fg(THEME.bright)(hoverLabel.slice(1))])
       const el = new TextRenderable(this.renderer, {
         id: `detail-file-${i}`,
-        content: new StyledText([fg(color)(label)]),
+        content: normalContent,
         fg: color,
         bg: THEME.panel,
         selectable: false,
         wrapMode: "none",
         onMouseOver: () => {
-          el.bg = THEME.panelAlt
+          el.bg = THEME.hoverBg
+          el.content = hoverContent
         },
         onMouseOut: () => {
           el.bg = THEME.panel
+          el.content = normalContent
         },
         onMouseDown: (event) => {
           if (event.button === 0) this.onFileClick?.(repo, i)

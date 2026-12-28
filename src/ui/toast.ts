@@ -18,6 +18,7 @@ export class ToastView {
   private message = ""
   private color: string = THEME.accent
   private duration = 2400
+  private hovered = false
 
   constructor(private renderer: CliRenderer) {
     this.box = new BoxRenderable(renderer, {
@@ -33,6 +34,8 @@ export class ToastView {
       borderStyle: "single",
       borderColor: THEME.accent,
       backgroundColor: THEME.overlayBg,
+      onMouseOver: () => this.setHovered(true),
+      onMouseOut: () => this.setHovered(false),
       onMouseDown: () => this.hide(),
     })
     this.text = new TextRenderable(renderer, {
@@ -44,6 +47,9 @@ export class ToastView {
       wrapMode: "none",
       height: 1,
       width: 10,
+      onMouseOver: () => this.setHovered(true),
+      onMouseOut: () => this.setHovered(false),
+      onMouseDown: () => this.hide(),
     })
     this.box.add(this.text)
   }
@@ -56,6 +62,7 @@ export class ToastView {
     this.message = message
     this.color = color
     this.duration = duration
+    this.hovered = false
     this.paint()
     this.box.visible = true
     if (this.timer) clearTimeout(this.timer)
@@ -75,6 +82,14 @@ export class ToastView {
 
   reposition(): void {
     if (this.box.visible) this.paint()
+  }
+
+  private setHovered(hovered: boolean): void {
+    if (this.hovered === hovered) return
+    this.hovered = hovered
+    const bgColor = hovered ? THEME.hoverBg : THEME.overlayBg
+    this.box.backgroundColor = bgColor
+    this.text.bg = bgColor
   }
 
   private paint(): void {
