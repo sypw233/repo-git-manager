@@ -110,6 +110,21 @@ export class RepoListView {
     return { x: el?.screenX ?? 2, y: el?.screenY ?? 3 }
   }
 
+  /** 终端坐标命中的行索引（仅列表可见区域内），供右键菜单跟随指针重新定位 */
+  rowIndexAtScreen(x: number, y: number): number | null {
+    const bx = this.box.screenX
+    const by = this.box.screenY
+    const bw = this.box.width
+    const bh = this.box.height
+    if (x <= bx || x >= bx + bw - 1 || y <= by || y >= by + bh - 1) return null
+    for (let i = 0; i < this.elements.length; i++) {
+      const el = this.elements[i]
+      if (!el || el.visible === false) continue
+      if (el.screenY === y) return i
+    }
+    return null
+  }
+
   setRows(rows: ListRow[], cursorKey?: string | null): void {
     const prevKey = cursorKey ?? this.currentRow?.key ?? null
     const sameKeys =

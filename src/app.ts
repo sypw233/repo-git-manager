@@ -25,6 +25,7 @@ import { BatchMenuView, ConfirmView, HelpView, InputBar, ResultView, type BatchM
 import { PickerView, type PickerButton, type PickerItem } from "./ui/picker"
 import { PopupMenuView, type PopupItem } from "./ui/popup"
 import { THEME } from "./ui/theme"
+import { ToastView } from "./ui/toast"
 import { displayWidth } from "./ui/text"
 
 type Mode = "list" | "batch" | "result" | "confirm" | "diff" | "help" | "picker"
@@ -114,6 +115,7 @@ export class App {
   private popupKind: "sort" | "more" | null = null
   private contextMenu: ContextMenuView
   private pickerView: PickerView
+  private toast: ToastView
 
   private mode: Mode = "list"
   private cursorKey: string | null = null
@@ -200,8 +202,10 @@ export class App {
     this.popup.onClose = () => this.closePopup()
     this.contextMenu = new ContextMenuView(renderer)
     this.contextMenu.onClose = () => this.closeContextMenu()
+    this.contextMenu.onBackdropRightClick = (x, y) => this.onContextBackdropRightClick(x, y)
     this.pickerView = new PickerView(renderer)
     this.pickerView.onClose = () => this.cancelPicker()
+    this.toast = new ToastView(renderer)
     this.listView.onRowClick = (index, action) => this.onRowMouse(index, action)
     this.listView.onRowContextMenu = (index, x, y) => this.onRowContextMenuMouse(index, x, y)
     this.detailView.onFileClick = (repo, fileIndex) => {
@@ -264,6 +268,7 @@ export class App {
     renderer.root.add(this.pickerView.backdrop)
     renderer.root.add(this.pickerView.box)
     renderer.root.add(this.footer.box)
+    renderer.root.add(this.toast.box)
     this.layout()
 
     renderer.keyInput.on("keypress", this.keyHandler)
@@ -277,7 +282,6 @@ export class App {
     this.setHints(HINTS.list)
     this.updateToolbar()
     this.renderHeader()
-    this.footer.setStatus("正在扫描仓库…", THEME.yellow)
     await this.reloadAll(true)
   }
 
@@ -304,6 +308,7 @@ export class App {
       this.setStatus(`加载失败: ${err instanceof Error ? err.message : String(err)}`, THEME.red)
     } finally {
       this.busy = false
+      this.footer.setStatus("", THEME.muted)
       this.renderHeader()
     }
   }
@@ -351,8 +356,7 @@ export class App {
   }
 
   private setStatus(message: string, color: string = THEME.muted): void {
-    this.footer.setStatus(message, color)
-    this.renderHeader()
+    this.toast.show(message, color)
   }
 
   private setHints(full: string): void {
@@ -853,16 +857,18 @@ export class App {
       return
     }
     this.busy = true
-    this.setStatus(`正在刷新 ${targets.length} 个仓库状态…`, THEME.yellow)
+    this.footer.setStatus(`正在刷新 ${targets.length} 个仓库状态…`, THEME.yellow)
     try {
       await this.store.refresh(targets, (done, total) => {
         this.footer.setStatus(`正在刷新状态（${done}/${total}）…`, THEME.yellow)
       })
       this.rebuildRows(this.cursorKey)
+      this.renderHeader()
       this.setStatus(`已刷新 ${targets.length} 个仓库状态`, THEME.green)
     } catch (err) {
       this.setStatus(`刷新失败: ${err instanceof Error ? err.message : String(err)}`, THEME.red)
     } finally {
+      this.footer.setStatus("", THEME.muted)
       this.busy = false
     }
   }
@@ -906,6 +912,7 @@ export class App {
     this.mode = "list"
     this.updateToolbar()
     this.setHints(HINTS.list)
+    this.footer.setStatus("", THEME.muted)
     this.setStatus("返回列表", THEME.muted)
     this.afterCursorMove()
   }
@@ -949,7 +956,7 @@ export class App {
     this.mode = "list"
     this.updateToolbar()
     this.setHints(HINTS.list)
-    this.footer.setStatus("返回列表", THEME.muted)
+    this.footer.setStatus("", THEME.muted)
   }
 
   private onHelpKey(key: KeyEvent): void {
@@ -1004,6 +1011,40 @@ export class App {
     const row = this.listView.currentRow
     if (!row) return
     void this.openRowContextMenu(row, x, y)
+  }
+
+  /** 右键菜单打开时在菜单外再次右键：菜单跟随指针移到新目标，空白处则关闭 */
+  private onContextBackdropRightClick(x: number, y: number): void {
+    if (this.busy || this.inputBar.isOpen || !this.contextMenu.isOpen) return
+    if (this.mode === "list") {
+      const rowIndex = this.listView.rowIndexAtScreen(x, y)
+      if (rowIndex !== null) {
+        this.contextMenu.close()
+        this.moveCursorTo(rowIndex)
+        const row = this.listView.currentRow
+        if (row) {
+          void this.openRowContextMenu(row, x, y)
+          return
+        }
+      }
+      const detailRepo = this.detailView.currentRepoInfo
+      const detailFile = this.detailView.fileIndexAtScreen(x, y)
+      if (detailRepo && detailFile !== null) {
+        this.openFileContextMenu(detailRepo, detailFile, x, y)
+        return
+      }
+      this.closeContextMenu()
+      return
+    }
+    if (this.mode === "diff") {
+      const repo = this.diffView.currentRepoInfo
+      const fileIndex = this.diffView.fileIndexAtScreen(x, y)
+      if (repo && fileIndex !== null) {
+        this.openFileContextMenu(repo, fileIndex, x, y)
+        return
+      }
+      this.closeContextMenu()
+    }
   }
 
   private openContextMenuForCurrent(): void {
@@ -1633,7 +1674,7 @@ export class App {
     const state = this.commitPicker
     if (!state || !this.pickerAction || state.loadingMore) return
     if (!state.hasMore) {
-      this.footer.setStatus("没有更多提交了", THEME.muted)
+      this.setStatus("没有更多提交了", THEME.muted)
       return
     }
     state.loadingMore = true
@@ -1720,6 +1761,7 @@ export class App {
       this.mode = "list"
       this.updateToolbar()
       this.setHints(HINTS.list)
+      this.footer.setStatus("", THEME.muted)
       this.setStatus(kind === "branch" ? "已取消切换分支" : "已取消重置", THEME.muted)
     }
   }
@@ -1810,7 +1852,7 @@ export class App {
     this.batchView.box.visible = true
     this.updateToolbar()
     this.setHints(HINTS.batch)
-    this.setStatus("选择要执行的操作", THEME.accent)
+    this.footer.setStatus("选择要执行的操作", THEME.accent)
   }
 
   private onBatchKey(key: KeyEvent): void {
@@ -1886,6 +1928,7 @@ export class App {
     this.confirmView.open()
     this.updateToolbar()
     this.setHints(HINTS.confirm)
+    this.footer.setStatus("", THEME.muted)
     this.setStatus("等待确认…", THEME.red)
   }
 
@@ -1943,7 +1986,7 @@ export class App {
     this.body.visible = false
     this.updateToolbar()
     this.setHints("执行中…  Ctrl+C 退出")
-    this.setStatus(`正在执行 ${action.title}（0/${targets.length}）…`, THEME.yellow)
+    this.footer.setStatus(`正在执行 ${action.title}（0/${targets.length}）…`, THEME.yellow)
 
     const title = `${action.title}${arg ? ` ${arg}` : ""}`
     try {
@@ -1974,8 +2017,10 @@ export class App {
       }
 
       this.rebuildRows(this.cursorKey)
+      this.renderHeader()
       this.busy = false
       this.setHints(HINTS.result)
+      this.footer.setStatus("", THEME.muted)
       const skipText = skipped > 0 ? ` · 跳过 ${skipped}` : ""
       const refreshText = refreshError ? `（状态刷新失败: ${refreshError}）` : "（状态已刷新）"
       this.setStatus(
@@ -2070,6 +2115,7 @@ export class App {
     this.inputKind = null
     this.promptAction = null
     this.inputBar.close()
+    this.footer.setStatus(this.mode === "batch" ? "选择要执行的操作" : "", THEME.muted)
     this.setHints(this.mode === "batch" ? HINTS.batch : HINTS.list)
   }
 
@@ -2094,6 +2140,7 @@ export class App {
     this.body.visible = true
     this.updateToolbar()
     this.setHints(HINTS.list)
+    this.footer.setStatus("", THEME.muted)
     if (message !== undefined) this.setStatus(message, color)
     this.afterCursorMove()
     this.renderHeader()
@@ -2114,6 +2161,7 @@ export class App {
     this.toolbar.setWidth(width)
     this.header.setWidth(width)
     this.footer.setWidth(width)
+    this.toast.reposition()
   }
 
   private onResize(): void {
@@ -2123,11 +2171,13 @@ export class App {
     this.layout()
     this.diffView.resize()
     if (this.pickerView.isOpen) this.pickerView.layout()
+    this.toast.reposition()
     this.updateDetail()
     this.renderHeader()
   }
 
   private quit(): void {
+    this.toast.hide()
     killActiveGitProcesses()
     this.renderer.keyInput.off("keypress", this.keyHandler)
     this.renderer.off("resize", this.resizeHandler)

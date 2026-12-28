@@ -28,6 +28,7 @@ export class DetailView {
   private scroll: ScrollBoxRenderable
   private text: TextRenderable
   private fileEls: TextRenderable[] = []
+  private currentRepo: RepoInfo | null = null
   private innerWidth: number
 
   constructor(private renderer: CliRenderer) {
@@ -89,8 +90,33 @@ export class DetailView {
     this.fileEls = []
   }
 
+  /** 详情当前展示的仓库（目录行时为 null） */
+  get currentRepoInfo(): RepoInfo | null {
+    return this.currentRepo
+  }
+
+  /** 终端坐标命中的变更文件索引，供右键菜单跟随指针重新定位 */
+  fileIndexAtScreen(x: number, y: number): number | null {
+    if (!this.currentRepo) return null
+    const bx = this.box.screenX
+    const by = this.box.screenY
+    const bw = this.box.width
+    const bh = this.box.height
+    if (x <= bx || x >= bx + bw - 1 || y <= by || y >= by + bh - 1) return null
+    const sy = this.scroll.screenY
+    const sh = this.scroll.height
+    if (y < sy || y >= sy + sh) return null
+    for (let i = 0; i < this.fileEls.length; i++) {
+      const el = this.fileEls[i]
+      if (!el || el.visible === false) continue
+      if (el.screenY === y) return i
+    }
+    return null
+  }
+
   render(row: ListRow | undefined, isSelected: (repo: RepoInfo) => boolean, emptyText = " 没有匹配的仓库"): void {
     this.clearFileEls()
+    this.currentRepo = null
     if (!row) {
       this.text.content = new StyledText([fg(THEME.muted)(`\n ${emptyText.trim()}`)])
       this.scroll.scrollTo(0)
@@ -100,6 +126,7 @@ export class DetailView {
       this.renderDir(row, isSelected)
       return
     }
+    this.currentRepo = row.repo
     this.renderRepo(row.repo, isSelected(row.repo))
     this.scroll.scrollTo(0)
   }

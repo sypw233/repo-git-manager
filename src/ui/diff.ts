@@ -176,6 +176,25 @@ export class DiffView {
     return { x: el?.screenX ?? 2, y: el?.screenY ?? 4 }
   }
 
+  /** 终端坐标命中的变更文件索引（左侧文件面板内），供右键菜单跟随指针重新定位 */
+  fileIndexAtScreen(x: number, y: number): number | null {
+    if (!this.repo) return null
+    const bx = this.leftBox.screenX
+    const by = this.leftBox.screenY
+    const bw = this.leftBox.width
+    const bh = this.leftBox.height
+    if (x <= bx || x >= bx + bw - 1 || y <= by || y >= by + bh - 1) return null
+    const sy = this.fileScroll.screenY
+    const sh = this.fileScroll.height
+    if (y < sy || y >= sy + sh) return null
+    for (let i = 0; i < this.fileEls.length; i++) {
+      const el = this.fileEls[i]
+      if (!el || el.visible === false) continue
+      if (el.screenY === y) return i
+    }
+    return null
+  }
+
   async open(repo: RepoInfo, fileIndex = 0): Promise<void> {
     this.loadSeq++
     this.cache.clear()

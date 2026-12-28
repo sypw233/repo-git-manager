@@ -48,6 +48,8 @@ export class ContextMenuView {
   readonly backdrop: BoxRenderable
   readonly box: BoxRenderable
   onClose?: () => void
+  /** 菜单打开时在空白处右键：传入终端坐标，由 App 决定命中新目标或关闭 */
+  onBackdropRightClick?: (x: number, y: number) => void
   private renderer: CliRenderer
   private summaryText: TextRenderable
   private scroll: ScrollBoxRenderable
@@ -71,7 +73,11 @@ export class ContextMenuView {
       visible: false,
       zIndex: 20,
       onMouseDown: (event) => {
-        if (event.button === 0 || event.button === 2) this.onClose?.()
+        if (event.button === 0) this.onClose?.()
+        else if (event.button === 2) {
+          if (this.onBackdropRightClick) this.onBackdropRightClick(event.x, event.y)
+          else this.onClose?.()
+        }
       },
     })
     this.box = new BoxRenderable(renderer, {
@@ -91,6 +97,9 @@ export class ContextMenuView {
       titleColor: THEME.accent,
       titleAlignment: "left",
       flexDirection: "column",
+      onMouseDown: (event) => {
+        if (event.button === 2) this.reposition(event.x, event.y)
+      },
     })
     this.summaryText = new TextRenderable(renderer, {
       id: "context-summary",
@@ -102,6 +111,9 @@ export class ContextMenuView {
       height: 1,
       flexShrink: 0,
       width: 10,
+      onMouseDown: (event) => {
+        if (event.button === 2) this.reposition(event.x, event.y)
+      },
     })
     this.scroll = new ScrollBoxRenderable(renderer, {
       id: "context-scroll",
@@ -166,17 +178,11 @@ export class ContextMenuView {
     const visibleRows = Math.min(this.displayRows.length, maxVisible)
     this.boxHeight = visibleRows + 3
 
-    let x = Math.floor(opts.x)
-    let y = Math.floor(opts.y)
-    if (x + this.boxWidth > termW - 1) x = Math.max(1, termW - this.boxWidth - 1)
-    if (x < 1) x = 1
-    if (y + this.boxHeight > termH - 1) y = Math.max(1, termH - this.boxHeight - 1)
-    if (y < 1) y = 1
-
-    this.box.left = x
-    this.box.top = y
+    this.box.left = Math.floor(opts.x)
+    this.box.top = Math.floor(opts.y)
     this.box.width = this.boxWidth
     this.box.height = this.boxHeight
+    this.reposition(opts.x, opts.y)
     this.box.title = ` ${opts.title ?? "操作菜单"} `
     this.summaryText.width = this.innerWidth
     this.summaryText.content = new StyledText([
@@ -196,6 +202,9 @@ export class ContextMenuView {
           height: 1,
           width: this.innerWidth,
           onMouseScroll: (event) => this.handleRowWheel(event),
+          onMouseDown: (event) => {
+            if (event.button === 2) this.reposition(event.x, event.y)
+          },
         })
         el.content = new StyledText([fg(THEME.dim)(fitDisplay(` ${row.text ?? ""}`, this.innerWidth))])
         this.rows.push(el)
@@ -219,6 +228,8 @@ export class ContextMenuView {
           if (event.button === 0 && item.enabled) {
             this.setSelected(itemIndex)
             item.onSelect()
+          } else if (event.button === 2) {
+            this.reposition(event.x, event.y)
           }
         },
       })
@@ -233,6 +244,20 @@ export class ContextMenuView {
     this.scroll.scrollTo(0)
     this.paint()
     this.scrollSelectedIntoView()
+  }
+
+  /** 把菜单左上角移动到指定终端坐标（自动避让边缘），用于跟随鼠标指针 */
+  reposition(x: number, y: number): void {
+    const termW = Math.max(20, this.renderer.terminalWidth)
+    const termH = Math.max(8, this.renderer.terminalHeight)
+    let nx = Math.floor(x)
+    let ny = Math.floor(y)
+    if (nx + this.boxWidth > termW - 1) nx = Math.max(1, termW - this.boxWidth - 1)
+    if (nx < 1) nx = 1
+    if (ny + this.boxHeight > termH - 1) ny = Math.max(1, termH - this.boxHeight - 1)
+    if (ny < 1) ny = 1
+    this.box.left = nx
+    this.box.top = ny
   }
 
   close(): void {
