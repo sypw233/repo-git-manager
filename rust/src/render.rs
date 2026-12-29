@@ -518,8 +518,12 @@ impl App {
         let blk = block(&title, theme::BORDER, theme::PANEL, BorderType::Plain);
         let inner = blk.inner(rect);
         frame.render_widget(blk, rect);
-        self.list_view_h = inner.height as usize;
-        self.ensure_cursor_visible();
+        let new_h = inner.height as usize;
+        let resized = new_h != self.list_view_h;
+        self.list_view_h = new_h;
+        if resized {
+            self.ensure_cursor_visible();
+        }
         let scrollable = self.rows.len() > inner.height as usize;
         let row_w = inner.width.saturating_sub(if scrollable { 1 } else { 0 }) as usize;
         let max_scroll = self.rows.len().saturating_sub(inner.height as usize);

@@ -29,7 +29,7 @@ use ratatui::Terminal;
 use app::App;
 use discover::DiscoverOptions;
 
-const VERSION: &str = "0.8.0";
+const VERSION: &str = "0.8.1";
 
 fn expand_home(input: &str) -> String {
     if input == "~" {
