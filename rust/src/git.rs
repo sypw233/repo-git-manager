@@ -387,3 +387,178 @@ pub fn load_remote_for(abs_path: &str) -> String {
             .join("; ")
     }
 }
+
+pub fn recent_commit_subjects(repo_abs: &str, limit: usize) -> Vec<String> {
+    let n = format!("-{}", limit.max(1));
+    let res = git(repo_abs, &["log", &n, "--pretty=format:%s"], 10_000);
+    if !res.ok {
+        return Vec::new();
+    }
+    res.stdout
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn truncate_bytes_utf8(s: &str, max: usize) -> (&str, bool) {
+    if s.len() <= max {
+        return (s, false);
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&s[..end], true)
+}
+
+pub fn diff_for_commit(repo_abs: &str, files: &[ChangedFile]) -> String {
+    const PER_FILE_MAX: usize = 16 * 1024;
+    const TOTAL_MAX: usize = 64 * 1024;
+    let mut out = String::new();
+    let mut total_truncated = false;
+    for file in files {
+        if out.len() >= TOTAL_MAX {
+            total_truncated = true;
+            out.push_str("\n...（总 diff 已截断，剩余文件省略）\n");
+            break;
+        }
+        let header = format!(
+            "\n=== 文件: {} ({}) ===\n",
+            file.path, file.xy
+        );
+        let body = if file.xy == "??" {
+            let full = std::path::Path::new(repo_abs).join(&file.path);
+            match std::fs::read(&full) {
+                Ok(bytes) => {
+                    if bytes.iter().take(8192).any(|b| *b == 0) {
+                        format!("[binary file: {} bytes]\n", bytes.len())
+                    } else {
+                        let text = String::from_utf8_lossy(&bytes);
+                        let (piece, cut) = truncate_bytes_utf8(&text, PER_FILE_MAX);
+                        let mut s = format!("diff --git a/{p} b/{p}\nnew file: {p}\n", p = file.path);
+                        let mut line_count = 0usize;
+                        for line in piece.lines() {
+                            s.push('+');
+                            s.push_str(line);
+                            s.push('\n');
+                            line_count += 1;
+                        }
+                        if cut {
+                            s.push_str("...（文件内容已截断）\n");
+                        }
+                        let _ = line_count;
+                        s
+                    }
+                }
+                Err(e) => format!("[无法读取未跟踪文件: {}]\n", e),
+            }
+        } else {
+            let res = git(
+                repo_abs,
+                &["diff", "--no-color", "--no-ext-diff", "HEAD", "--", &file.path],
+                15_000,
+            );
+            let mut text = if res.ok {
+                res.stdout
+            } else {
+                let cached = git(
+                    repo_abs,
+                    &["diff", "--cached", "--no-color", "--no-ext-diff", "--", &file.path],
+                    15_000,
+                );
+                let unstaged = git(
+                    repo_abs,
+                    &["diff", "--no-color", "--no-ext-diff", "--", &file.path],
+                    15_000,
+                );
+                format!("{}{}", cached.stdout, unstaged.stdout)
+            };
+            if text.trim().is_empty() {
+                text = format!("[无文本 diff，状态 {}]\n", file.xy);
+            }
+            let (piece, cut) = truncate_bytes_utf8(&text, PER_FILE_MAX);
+            let mut s = piece.to_string();
+            if cut {
+                s.push_str("\n...（单文件 diff 已截断）\n");
+            }
+            s
+        };
+        let remaining = TOTAL_MAX.saturating_sub(out.len());
+        let (piece, cut) = truncate_bytes_utf8(&body, remaining.min(PER_FILE_MAX + 256));
+        out.push_str(&header);
+        out.push_str(piece);
+        if cut {
+            total_truncated = true;
+            out.push_str("\n...（总 diff 已截断）\n");
+            break;
+        }
+    }
+    if total_truncated && !out.contains("已截断") {
+        out.push_str("\n...（总 diff 已截断）\n");
+    }
+    out
+}
+
+pub fn commit_selected(
+    repo_abs: &str,
+    paths: &[String],
+    message: &str,
+    all_files: bool,
+) -> Result<String, String> {
+    if paths.is_empty() {
+        return Err("没有勾选任何文件".to_string());
+    }
+    let msg = message.trim();
+    if msg.is_empty() {
+        return Err("提交信息不能为空".to_string());
+    }
+    let mut add_args: Vec<String> = vec![
+        "--literal-pathspecs".to_string(),
+        "add".to_string(),
+        "-A".to_string(),
+        "--".to_string(),
+    ];
+    add_args.extend(paths.iter().cloned());
+    let add_ref: Vec<&str> = add_args.iter().map(|s| s.as_str()).collect();
+    let add_res = git(repo_abs, &add_ref, 30_000);
+    if !add_res.ok {
+        let detail = if !add_res.stderr.trim().is_empty() {
+            add_res.stderr.trim().to_string()
+        } else if add_res.timed_out {
+            "git add 超时".to_string()
+        } else {
+            "git add 失败".to_string()
+        };
+        return Err(format!("暂存选中文件失败：{}", detail));
+    }
+    let mut commit_args: Vec<String> = vec!["--literal-pathspecs".to_string(), "commit".to_string(), "-m".to_string(), msg.to_string()];
+    if !all_files {
+        commit_args.push("--".to_string());
+        commit_args.extend(paths.iter().cloned());
+    }
+    let commit_ref: Vec<&str> = commit_args.iter().map(|s| s.as_str()).collect();
+    let res = git(repo_abs, &commit_ref, 60_000);
+    if res.ok {
+        let mut out = String::new();
+        if !res.stdout.trim().is_empty() {
+            out.push_str(res.stdout.trim());
+        }
+        if !res.stderr.trim().is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(res.stderr.trim());
+        }
+        Ok(out)
+    } else {
+        let detail = if !res.stderr.trim().is_empty() {
+            res.stderr.trim().to_string()
+        } else if res.timed_out {
+            "git commit 超时".to_string()
+        } else {
+            "git commit 失败".to_string()
+        };
+        Err(format!("提交失败：{}", detail))
+    }
+}

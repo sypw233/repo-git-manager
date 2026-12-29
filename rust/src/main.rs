@@ -1,3 +1,4 @@
+mod acp;
 mod actions;
 mod app;
 mod clipboard;
@@ -29,7 +30,7 @@ use ratatui::Terminal;
 use app::App;
 use discover::DiscoverOptions;
 
-const VERSION: &str = "0.9.0";
+const VERSION: &str = "0.10.0";
 
 fn expand_home(input: &str) -> String {
     if input == "~" {

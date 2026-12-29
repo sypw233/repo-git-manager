@@ -1,7 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -14,10 +16,11 @@ use crate::actions::{
     action_command, action_steps, actions, file_actions, find_action, find_action_by_key,
     unavailable_reason, validate_action_arg, ActionDef,
 };
+use crate::acp;
 use crate::clipboard::copy_text;
 use crate::diff::load_file_diff;
 use crate::discover::{spawn_load_repos, DiscoverOptions, LoadMessage};
-use crate::git::{load_remote_for, read_repo_status};
+use crate::git::{commit_selected, load_remote_for, read_repo_status};
 use crate::refs::{list_branches, list_commits};
 use crate::store::RepoStore;
 use crate::theme;
@@ -35,6 +38,7 @@ pub enum Mode {
     Result,
     Confirm,
     Picker,
+    Commit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +51,10 @@ pub enum HitId {
     ListSel(usize),
     ListFold(usize),
     DetailFile(usize),
+    DetailCheck(usize),
+    DetailAction(&'static str),
     DiffFile(usize),
+    DiffCheck(usize),
     DiffBtn(&'static str),
     BatchBack,
     BatchItem(usize),
@@ -59,6 +66,13 @@ pub enum HitId {
     HelpBtn(&'static str),
     Toast,
     ScrollBar(ScrollArea),
+    CommitCheck(usize),
+    CommitAll,
+    CommitNone,
+    CommitAi,
+    CommitSubmit,
+    CommitCancel,
+    CommitInput,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +159,17 @@ pub enum MenuAction {
     DetailCopyAll,
     DetailSelectAll,
     DetailClearSelection,
+    PaneCopySelection(TextPane),
+    PaneCopyAll(TextPane),
+    PaneSelectAll(TextPane),
+    PaneClearSelection(TextPane),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextPane {
+    Diff,
+    Result,
+    Help,
 }
 
 #[derive(Debug, Clone)]
@@ -363,6 +388,8 @@ pub enum AppEvent {
     Branches { seq: u64, repo_abs: String, result: Result<Vec<crate::refs::BranchInfo>, String> },
     Commits { seq: u64, skip: usize, result: Result<(Vec<crate::refs::CommitInfo>, bool), String> },
     DiffLoaded { seq: u64, result: FileDiff },
+    CommitDone { repo_abs: String, result: Result<String, String> },
+    CommitAi { seq: u64, result: Result<String, String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,6 +398,26 @@ pub struct DetailSelection {
     pub anchor_col: usize,
     pub focus_line: usize,
     pub focus_col: usize,
+}
+
+#[derive(Clone)]
+pub struct CommitModal {
+    pub repo_abs: String,
+    pub repo_path: String,
+    pub files: Vec<ChangedFile>,
+    pub message: String,
+    pub cursor: usize,
+    pub error: Option<String>,
+    pub submitting: bool,
+    pub generating: bool,
+    pub gen_started: Option<Instant>,
+    pub gen_seq: u64,
+    pub gen_cancel: Option<Arc<AtomicBool>>,
+    pub return_mode: Mode,
+    pub box_rect: Rect,
+    pub msg_rect: Rect,
+    pub file_scroll: usize,
+    pub file_view_h: usize,
 }
 
 pub struct App {
@@ -396,6 +443,18 @@ pub struct App {
     pub detail_dragging: bool,
     pub detail_drag_moved: bool,
     pub detail_pending_click: Option<HitId>,
+    pub commit_selection: HashMap<String, BTreeSet<String>>,
+    pub commit_modal: Option<CommitModal>,
+    pub diff_lines: Vec<String>,
+    pub diff_view: Option<Rect>,
+    pub diff_sel: Option<DetailSelection>,
+    pub result_lines: Vec<String>,
+    pub result_view: Option<Rect>,
+    pub result_sel: Option<DetailSelection>,
+    pub help_lines: Vec<String>,
+    pub help_view: Option<Rect>,
+    pub help_sel: Option<DetailSelection>,
+    pub pane_drag: Option<(TextPane, bool)>,
     pub help_scroll: usize,
     pub help_view_h: usize,
     pub help_max_scroll: usize,
@@ -475,6 +534,7 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
                 ("输入框按钮", "输入框右侧 [确认 Enter] [取消/清除 Esc] 可点击提交或取消"),
                 ("详情文本选择", "在详情面板按住鼠标左键拖动选择文本，选区高亮显示；Esc 清除选区"),
                 ("复制详情文本", "Ctrl+C 复制选中文本；右键详情文本可复制选中/全部详情、全选或清除选择"),
+                ("Diff / 帮助 / 结果文本选择", "在内容区按住鼠标左键拖动选择文本，选区高亮；Ctrl+C 复制选中，Ctrl+A 全选，Esc 先清除选区；右键菜单复制选中/全部/全选/清除"),
             ],
         ),
         (
@@ -528,7 +588,9 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
                 ("g / G", "滚动到顶部 / 底部"),
                 ("鼠标点击 / 滚轮 / 拖动", "点击文件切换；滚轮/拖动滚动 diff；右键文件菜单"),
                 ("Diff 工具栏", "← 返回、文件↑↓、上页/下页、顶部/底部，窄屏收进 [更多 ▾]"),
-                ("Esc / d / q", "返回列表"),
+                ("Space / a", "勾选当前文件 / 全选或取消全选文件（用于提交）"),
+                ("c", "打开提交弹窗，提交 Diff 中勾选的文件"),
+                ("Esc / d / q", "清除选区（如有）或返回列表"),
             ],
         ),
         (
@@ -536,6 +598,9 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
             vec![
                 ("Enter", "打开批量操作菜单"),
                 ("右键菜单 / 批量操作", "支持 Fetch/Pull/Push/Status/Log/Add/Unstage/Commit/Stash/Discard/Clean/Checkout/Branch/Reset…"),
+                ("详情勾选文件 / c", "在详情或 Diff 中勾选要提交的文件（默认全选），按 c 打开提交弹窗"),
+                ("提交弹窗", "↑↓ 选择文件，Space 勾选，a 全选，Enter 进入提交信息，Ctrl+S 提交，Ctrl+G 调用 ACP AI 生成提交信息，Esc 取消"),
+                ("AI 生成提交信息", "默认命令 opencode acp，可用环境变量 RGM_ACP_COMMAND 覆盖；只读权限自动允许，写/执行权限自动拒绝；生成中再按 Ctrl+G 取消"),
                 ("切换分支 / 重置提交", "c / r 弹出选择器（本地分支或最近 10 条提交，可 [加载更多]/[刷新]/[手动输入]）"),
                 ("右键菜单操作", "目录行作用于目录下全部仓库；多选时右键已勾选行作用于全部已勾选仓库"),
                 ("f", "重新扫描全部仓库"),
@@ -575,6 +640,18 @@ impl App {
             detail_dragging: false,
             detail_drag_moved: false,
             detail_pending_click: None,
+            commit_selection: HashMap::new(),
+            commit_modal: None,
+            diff_lines: Vec::new(),
+            diff_view: None,
+            diff_sel: None,
+            result_lines: Vec::new(),
+            result_view: None,
+            result_sel: None,
+            help_lines: Vec::new(),
+            help_view: None,
+            help_sel: None,
+            pane_drag: None,
             help_scroll: 0,
             help_view_h: 10,
             help_max_scroll: 0,
@@ -1325,6 +1402,18 @@ impl App {
     fn execute_menu_action(&mut self, action: MenuAction, ctx: Option<ContextTarget>) {
         match action {
             MenuAction::None => {}
+            MenuAction::PaneCopySelection(pane) => {
+                self.copy_pane_selection(pane);
+            }
+            MenuAction::PaneCopyAll(pane) => {
+                self.copy_pane_all(pane);
+            }
+            MenuAction::PaneSelectAll(pane) => {
+                self.select_all_pane(pane);
+            }
+            MenuAction::PaneClearSelection(pane) => {
+                self.clear_pane_selection(pane);
+            }
             MenuAction::Toolbar(key) => {
                 if let Some(rest) = key.strip_prefix("diff:") {
                     self.dispatch_diff_button(rest);
@@ -1746,6 +1835,9 @@ impl App {
             return false;
         }
         let hit = self.hit_at(x, y);
+        if matches!(hit, Some(HitId::DetailCheck(_)) | Some(HitId::DetailAction(_))) {
+            return false;
+        }
         let Some((line, col)) = self.detail_pos_from_mouse(x, y) else { return false };
         self.detail_pending_click = match hit {
             Some(HitId::DetailFile(_)) => hit,
@@ -1809,6 +1901,8 @@ impl App {
         self.mode = Mode::Help;
         self.help_scroll = 0;
         self.help_view_h = 10;
+        self.help_sel = None;
+        self.pane_drag = None;
         self.hover = None;
     }
 
@@ -1899,6 +1993,10 @@ impl App {
         self.mode = Mode::Result;
         self.busy = true;
         self.result_scroll = 0;
+        self.result_sel = None;
+        self.result_lines.clear();
+        self.result_view = None;
+        self.pane_drag = None;
         self.hover = None;
         self.set_status(&format!("正在执行 {}（0/{}）…", def.title, total), theme::YELLOW);
         let tx = self.tx.clone();
@@ -2759,6 +2857,10 @@ impl App {
             files_view_h: 10,
         });
         self.diff_scroll = 0;
+        self.diff_sel = None;
+        self.diff_lines.clear();
+        self.diff_view = None;
+        self.pane_drag = None;
         self.mode = Mode::Diff;
         self.clear_detail_selection();
         self.hover = None;
@@ -2831,6 +2933,10 @@ impl App {
 
     fn close_diff(&mut self) {
         self.diff = None;
+        self.diff_sel = None;
+        self.diff_lines.clear();
+        self.diff_view = None;
+        self.pane_drag = None;
         self.mode = Mode::List;
         self.hover = None;
     }
@@ -2874,6 +2980,7 @@ impl App {
                     self.scanning = false;
                     let n = repos.len();
                     self.store.set_repos(repos);
+                    self.prune_commit_selections();
                     self.rebuild_rows();
                     self.set_status(&format!("已加载 {} 个仓库", n), theme::GREEN);
                     self.maybe_load_cursor_remote();
@@ -2938,9 +3045,11 @@ impl App {
                     slot.remote = remote;
                     slot.remote_loaded = remote_loaded;
                 }
+                self.prune_commit_selections();
             }
             AppEvent::RefreshComplete { count } => {
                 self.pending_refresh = self.pending_refresh.saturating_sub(1);
+                self.prune_commit_selections();
                 self.rebuild_rows();
                 if self.pending_refresh == 0 {
                     if let Some((msg, color)) = self.refresh_toast.take() {
@@ -3105,6 +3214,61 @@ impl App {
                 diff.scroll = 0;
                 self.diff_scroll = 0;
             }
+            AppEvent::CommitDone { repo_abs, result } => {
+                if let Some(modal) = self.commit_modal.as_mut() {
+                    modal.submitting = false;
+                    match &result {
+                        Ok(msg) => {
+                            modal.message = String::new();
+                            modal.cursor = 0;
+                            modal.error = None;
+                            self.toast = Some(ToastState {
+                                message: format!("提交成功：{}", msg.lines().next().unwrap_or("")),
+                                color: theme::GREEN,
+                                expires_at: Instant::now() + Duration::from_secs(3),
+                            });
+                            self.commit_selection.remove(&repo_abs);
+                            self.close_commit_modal();
+                        }
+                        Err(e) => {
+                            modal.error = Some(e.clone());
+                        }
+                    }
+                }
+                if let Ok(msg) = &result {
+                    if let Some(repo) = self.repo_by_abs(&repo_abs) {
+                        self.set_status("正在刷新提交后的仓库…", theme::YELLOW);
+                        self.spawn_refresh(
+                            vec![repo],
+                            Some((
+                                format!("提交成功：{}", msg.lines().next().unwrap_or("")),
+                                theme::GREEN,
+                            )),
+                        );
+                    }
+                }
+            }
+            AppEvent::CommitAi { seq, result } => {
+                let matches_seq = self.commit_modal.as_ref().map(|m| m.gen_seq == seq).unwrap_or(false);
+                if !matches_seq {
+                    return;
+                }
+                if let Some(modal) = self.commit_modal.as_mut() {
+                    modal.generating = false;
+                    modal.gen_cancel = None;
+                    modal.gen_started = None;
+                    match result {
+                        Ok(msg) => {
+                            modal.message = msg;
+                            modal.cursor = modal.message.chars().count();
+                            modal.error = None;
+                        }
+                        Err(e) => {
+                            modal.error = Some(e);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3140,19 +3304,33 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
         {
-            if self.mode == Mode::List
-                && self.input.is_none()
-                && self.menu.is_none()
-                && self.picker.is_none()
-                && self.detail_sel.is_some()
-            {
-                if !self.copy_detail_selection() {
-                    self.show_toast("没有可复制的选中文本", theme::MUTED);
+            if self.input.is_none() && self.menu.is_none() && self.picker.is_none() {
+                if let Some(pane) = self.current_pane() {
+                    if self.pane_selected_text(pane).is_some() {
+                        self.copy_pane_selection(pane);
+                        return;
+                    }
                 }
-                return;
+                if self.mode == Mode::List && self.detail_sel.is_some() {
+                    if !self.copy_detail_selection() {
+                        self.show_toast("没有可复制的选中文本", theme::MUTED);
+                    }
+                    return;
+                }
             }
             self.quit = true;
             return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A'))
+            && self.input.is_none()
+            && self.menu.is_none()
+            && self.picker.is_none()
+        {
+            if let Some(pane) = self.current_pane() {
+                self.select_all_pane(pane);
+                return;
+            }
         }
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D'))
@@ -3185,6 +3363,7 @@ impl App {
             Mode::Help => self.handle_help_key(key),
             Mode::Result => self.handle_result_key(key),
             Mode::Confirm => self.handle_confirm_key(key),
+            Mode::Commit => self.handle_commit_key(key),
             Mode::Picker => {}
         }
     }
@@ -3389,6 +3568,7 @@ impl App {
             KeyCode::Char('o') => self.open_root_input(),
             KeyCode::Char('r') => self.refresh_current_row(),
             KeyCode::Char('d') => self.enter_diff(None),
+            KeyCode::Char('c') => self.open_commit_modal_current(),
             KeyCode::Char('m') | KeyCode::F(10) => self.open_context_for_cursor(None),
             KeyCode::Up | KeyCode::Char('k') => {
                 self.move_cursor_by(-1);
@@ -3489,7 +3669,15 @@ impl App {
 
     fn handle_diff_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('d') => self.close_diff(),
+            KeyCode::Esc => {
+                if self.diff_sel.is_some() {
+                    self.clear_pane_selection(TextPane::Diff);
+                    self.show_toast("已清除文本选区", theme::MUTED);
+                } else {
+                    self.close_diff();
+                }
+            }
+            KeyCode::Char('q') | KeyCode::Char('d') => self.close_diff(),
             KeyCode::Up | KeyCode::Char('k') => self.diff_move_file(-1),
             KeyCode::Down | KeyCode::Char('j') => self.diff_move_file(1),
             KeyCode::PageUp => self.diff_scroll_by(-((self.diff_view_h as isize * 85) / 100).max(1)),
@@ -3497,6 +3685,13 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => self.diff_scroll_by(-(self.diff_max_scroll as isize)),
             KeyCode::End | KeyCode::Char('G') => self.diff_scroll_by(self.diff_max_scroll as isize),
             KeyCode::Char('m') | KeyCode::F(10) => self.open_file_context_for_diff_cursor(None),
+            KeyCode::Char(' ') => {
+                if let Some(idx) = self.diff.as_ref().map(|d| d.selected) {
+                    self.toggle_diff_file_check(idx);
+                }
+            }
+            KeyCode::Char('a') => self.toggle_diff_all_checks(),
+            KeyCode::Char('c') => self.open_commit_modal_diff(),
             _ => {}
         }
     }
@@ -3512,8 +3707,16 @@ impl App {
     fn handle_help_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => {
+                if self.help_sel.is_some() {
+                    self.clear_pane_selection(TextPane::Help);
+                    self.show_toast("已清除文本选区", theme::MUTED);
+                    return;
+                }
                 self.mode = Mode::List;
                 self.help_scroll = 0;
+                self.help_sel = None;
+                self.help_lines.clear();
+                self.help_view = None;
             }
             KeyCode::Up | KeyCode::Char('k') => self.help_scroll_by(-1),
             KeyCode::Down | KeyCode::Char('j') => self.help_scroll_by(1),
@@ -3536,7 +3739,15 @@ impl App {
         }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
+                if self.result_sel.is_some() {
+                    self.clear_pane_selection(TextPane::Result);
+                    self.show_toast("已清除文本选区", theme::MUTED);
+                    return;
+                }
                 self.mode = Mode::List;
+                self.result_sel = None;
+                self.result_lines.clear();
+                self.result_view = None;
                 self.hover = None;
             }
             KeyCode::Up | KeyCode::Char('k') => self.result_scroll_by(-1),
@@ -3574,12 +3785,15 @@ impl App {
             MouseEventKind::Up(_) => {
                 self.scroll_drag = None;
                 self.finish_detail_drag();
+                self.finish_pane_drag();
             }
             MouseEventKind::Drag(_) => {
                 if let Some(area) = self.scroll_drag {
                     self.drag_scroll(area, y);
                 } else if self.detail_dragging {
                     self.update_detail_drag(x, y);
+                } else if self.pane_drag.is_some() {
+                    self.update_pane_drag(x, y);
                 }
             }
             MouseEventKind::ScrollUp => self.handle_scroll(x, y, -3),
@@ -3665,7 +3879,17 @@ impl App {
                 }
             }
             Some(HitId::DetailFile(idx)) => Some(HitId::DetailFile(*idx)),
+            Some(HitId::DetailCheck(idx)) => Some(HitId::DetailCheck(*idx)),
+            Some(HitId::DetailAction(k)) => Some(HitId::DetailAction(k)),
             Some(HitId::DiffFile(idx)) => Some(HitId::DiffFile(*idx)),
+            Some(HitId::DiffCheck(idx)) => Some(HitId::DiffCheck(*idx)),
+            Some(HitId::CommitCheck(idx)) => Some(HitId::CommitCheck(*idx)),
+            Some(HitId::CommitAll) => Some(HitId::CommitAll),
+            Some(HitId::CommitNone) => Some(HitId::CommitNone),
+            Some(HitId::CommitAi) => Some(HitId::CommitAi),
+            Some(HitId::CommitSubmit) => Some(HitId::CommitSubmit),
+            Some(HitId::CommitCancel) => Some(HitId::CommitCancel),
+            Some(HitId::CommitInput) => Some(HitId::CommitInput),
             Some(HitId::Toolbar(k)) => Some(HitId::Toolbar(k.clone())),
             Some(HitId::DiffBtn(k)) => Some(HitId::DiffBtn(k)),
             Some(HitId::ResultBtn(k)) => Some(HitId::ResultBtn(k)),
@@ -3689,6 +3913,36 @@ impl App {
         // Toast 点击隐藏
         if let Some(HitId::Toast) = self.hit_at(x, y) {
             self.toast = None;
+            return;
+        }
+        if self.mode == Mode::Commit {
+            let hit = self.hit_at(x, y);
+            match hit {
+                Some(HitId::CommitCheck(idx)) => {
+                    if let Some(modal) = self.commit_modal.as_ref() {
+                        if let Some(file) = modal.files.get(idx) {
+                            let abs = modal.repo_abs.clone();
+                            let path = file.path.clone();
+                            self.toggle_commit_file(&abs, &path);
+                        }
+                    }
+                }
+                Some(HitId::CommitAll) => {
+                    if let Some(abs) = self.commit_modal.as_ref().map(|m| m.repo_abs.clone()) {
+                        self.set_commit_all(&abs, true);
+                    }
+                }
+                Some(HitId::CommitNone) => {
+                    if let Some(abs) = self.commit_modal.as_ref().map(|m| m.repo_abs.clone()) {
+                        self.set_commit_all(&abs, false);
+                    }
+                }
+                Some(HitId::CommitAi) => self.start_ai_commit(),
+                Some(HitId::CommitSubmit) => self.submit_commit_modal(),
+                Some(HitId::CommitCancel) => self.close_commit_modal(),
+                Some(HitId::CommitInput) => {}
+                _ => {}
+            }
             return;
         }
         // 菜单优先
@@ -3788,6 +4042,10 @@ impl App {
         if self.busy {
             return;
         }
+        // Diff/Result/Help 文本选择
+        if self.try_start_pane_drag(x, y) {
+            return;
+        }
         // 详情文本选择（点击变更文件在鼠标抬起且未拖动时触发）
         if self.try_start_detail_drag(x, y) {
             return;
@@ -3825,6 +4083,28 @@ impl App {
                 if let Some(file) = repo.changes.get(idx) {
                     self.enter_diff_for(&repo.abs_path, Some(&file.path));
                 }
+            }
+            Some(HitId::DetailCheck(idx)) => {
+                let Some(ListRow::Repo { repo, .. }) = self.current_row() else { return };
+                if let Some(file) = repo.changes.get(idx) {
+                    let abs = repo.abs_path.clone();
+                    let path = file.path.clone();
+                    self.toggle_commit_file(&abs, &path);
+                }
+            }
+            Some(HitId::DetailAction(key)) => {
+                let Some(ListRow::Repo { repo, .. }) = self.current_row() else { return };
+                match key {
+                    "commit" => self.open_commit_modal_for(&repo, Mode::List),
+                    "all" => {
+                        let all = self.commit_all_selected_for(&repo.abs_path, &repo.changes);
+                        self.set_commit_all(&repo.abs_path, !all);
+                    }
+                    _ => {}
+                }
+            }
+            Some(HitId::DiffCheck(idx)) => {
+                self.toggle_diff_file_check(idx);
             }
             Some(HitId::DiffFile(idx)) => {
                 if let Some(diff) = self.diff.as_mut() {
@@ -3909,6 +4189,9 @@ impl App {
     }
 
     fn handle_right_down(&mut self, x: u16, y: u16) {
+        if self.mode == Mode::Commit {
+            return;
+        }
         if self.menu.is_some() {
             let in_box = self
                 .menu
@@ -3935,6 +4218,13 @@ impl App {
                                 self.open_detail_text_context(x, y);
                                 return;
                             }
+                        }
+                    }
+                } else if let Some(pane) = self.current_pane() {
+                    if let Some(rect) = self.pane_view(pane) {
+                        if rect_contains(rect, x, y) {
+                            self.open_pane_text_context(pane, x, y);
+                            return;
                         }
                     }
                 }
@@ -3964,6 +4254,14 @@ impl App {
             return;
         }
         let hit = self.hit_at(x, y);
+        if let Some(pane) = self.current_pane() {
+            if let Some(rect) = self.pane_view(pane) {
+                if rect_contains(rect, x, y) {
+                    self.open_pane_text_context(pane, x, y);
+                    return;
+                }
+            }
+        }
         if self.mode == Mode::List {
             if let Some(rect) = self.detail_view {
                 if rect_contains(rect, x, y) {
@@ -4028,6 +4326,13 @@ impl App {
             Mode::Diff => self.diff_scroll_by(delta),
             Mode::Result => self.result_scroll_by(delta),
             Mode::Help => self.help_scroll_by(delta),
+            Mode::Commit => {
+                if let Some(modal) = self.commit_modal.as_mut() {
+                    let max = modal.files.len().saturating_sub(5);
+                    let next = (modal.file_scroll as isize + delta).clamp(0, max as isize) as usize;
+                    modal.file_scroll = next;
+                }
+            }
             Mode::Batch => {
                 let total = actions().len();
                 if delta < 0 && self.batch.selected > 0 {
@@ -4111,6 +4416,8 @@ impl App {
             "pgdn" => self.diff_scroll_by(((self.diff_view_h as isize * 85) / 100).max(1)),
             "top" => self.diff_scroll_by(-(self.diff_max_scroll as isize)),
             "bottom" => self.diff_scroll_by(self.diff_max_scroll as isize),
+            "all" => self.toggle_diff_all_checks(),
+            "commit" => self.open_commit_modal_diff(),
             "more" => self.open_overflow_popup(),
             _ => {}
         }
@@ -4128,6 +4435,9 @@ impl App {
             "bottom" => self.result_scroll_by(self.result_max_scroll as isize),
             "back" => {
                 self.mode = Mode::List;
+                self.result_sel = None;
+                self.result_lines.clear();
+                self.result_view = None;
                 self.hover = None;
             }
             "more" => self.open_overflow_popup(),
@@ -4140,6 +4450,9 @@ impl App {
             "close" => {
                 self.mode = Mode::List;
                 self.help_scroll = 0;
+                self.help_sel = None;
+                self.help_lines.clear();
+                self.help_view = None;
             }
             "pgup" => self.help_scroll_by(-12),
             "pgdn" => self.help_scroll_by(12),
@@ -4148,6 +4461,727 @@ impl App {
             "more" => self.open_overflow_popup(),
             _ => {}
         }
+    }
+
+    // ---------- 提交选择、提交弹窗、AI 生成 ----------
+
+    fn repo_by_abs(&self, abs: &str) -> Option<RepoInfo> {
+        self.store.repos.iter().find(|r| r.abs_path == abs).cloned()
+    }
+
+    fn commit_paths_default(repo: &RepoInfo) -> BTreeSet<String> {
+        repo.changes.iter().map(|f| f.path.clone()).collect()
+    }
+
+    fn ensure_commit_entry(&mut self, repo: &RepoInfo) {
+        if repo.changes.is_empty() {
+            self.commit_selection.remove(&repo.abs_path);
+            return;
+        }
+        let paths = Self::commit_paths_default(repo);
+        self.commit_selection
+            .entry(repo.abs_path.clone())
+            .or_insert(paths);
+    }
+
+    pub fn is_commit_file_selected(&self, repo_abs: &str, path: &str) -> bool {
+        match self.commit_selection.get(repo_abs) {
+            Some(set) => set.contains(path),
+            None => true,
+        }
+    }
+
+    pub fn commit_selected_paths_for(&self, repo_abs: &str, changes: &[ChangedFile]) -> Vec<String> {
+        match self.commit_selection.get(repo_abs) {
+            Some(set) => changes
+                .iter()
+                .filter(|f| set.contains(&f.path))
+                .map(|f| f.path.clone())
+                .collect(),
+            None => changes.iter().map(|f| f.path.clone()).collect(),
+        }
+    }
+
+    pub fn commit_all_selected_for(&self, repo_abs: &str, changes: &[ChangedFile]) -> bool {
+        !changes.is_empty() && self.commit_selected_paths_for(repo_abs, changes).len() == changes.len()
+    }
+
+    fn toggle_commit_file(&mut self, repo_abs: &str, path: &str) {
+        if let Some(repo) = self.repo_by_abs(repo_abs) {
+            self.ensure_commit_entry(&repo);
+        }
+        if let Some(set) = self.commit_selection.get_mut(repo_abs) {
+            if !set.remove(path) {
+                set.insert(path.to_string());
+            }
+        }
+    }
+
+    fn set_commit_all(&mut self, repo_abs: &str, select: bool) {
+        if let Some(repo) = self.repo_by_abs(repo_abs) {
+            if select {
+                let paths = Self::commit_paths_default(&repo);
+                self.commit_selection.insert(repo_abs.to_string(), paths);
+            } else {
+                self.commit_selection
+                    .insert(repo_abs.to_string(), BTreeSet::new());
+            }
+        } else if let Some(modal) = self.commit_modal.as_ref() {
+            if select {
+                let paths: BTreeSet<String> = modal.files.iter().map(|f| f.path.clone()).collect();
+                self.commit_selection.insert(repo_abs.to_string(), paths);
+            } else {
+                self.commit_selection
+                    .insert(repo_abs.to_string(), BTreeSet::new());
+            }
+        }
+    }
+
+    fn prune_commit_selections(&mut self) {
+        let snapshot: Vec<(String, Vec<String>)> = self
+            .store
+            .repos
+            .iter()
+            .map(|r| (r.abs_path.clone(), r.changes.iter().map(|f| f.path.clone()).collect()))
+            .collect();
+        for (abs, paths) in snapshot {
+            if paths.is_empty() {
+                self.commit_selection.remove(&abs);
+            } else if let Some(set) = self.commit_selection.get_mut(&abs) {
+                let keep: HashSet<&String> = paths.iter().collect();
+                set.retain(|p| keep.contains(p));
+            }
+        }
+    }
+
+    fn open_commit_modal_for(&mut self, repo: &RepoInfo, return_mode: Mode) {
+        if repo.changes.is_empty() {
+            self.show_toast("工作区干净，没有可提交的文件", theme::MUTED);
+            return;
+        }
+        self.ensure_commit_entry(repo);
+        let selected = self.commit_selected_paths_for(&repo.abs_path, &repo.changes);
+        if selected.is_empty() {
+            self.show_toast("请先勾选至少一个要提交的文件", theme::YELLOW);
+            return;
+        }
+        self.mode = Mode::Commit;
+        self.hover = None;
+        self.menu = None;
+        self.picker = None;
+        self.input = None;
+        self.toast = None;
+        self.commit_modal = Some(CommitModal {
+            repo_abs: repo.abs_path.clone(),
+            repo_path: repo.path.clone(),
+            files: repo.changes.clone(),
+            message: String::new(),
+            cursor: 0,
+            error: None,
+            submitting: false,
+            generating: false,
+            gen_started: None,
+            gen_seq: 0,
+            gen_cancel: None,
+            return_mode,
+            box_rect: Rect::default(),
+            msg_rect: Rect::default(),
+            file_scroll: 0,
+            file_view_h: 6,
+        });
+    }
+
+    fn open_commit_modal_current(&mut self) {
+        let Some(ListRow::Repo { repo, .. }) = self.current_row() else {
+            self.show_toast("请选中一个仓库", theme::MUTED);
+            return;
+        };
+        self.open_commit_modal_for(&repo, Mode::List);
+    }
+
+    fn open_commit_modal_diff(&mut self) {
+        let Some(diff) = self.diff.as_ref() else { return };
+        let repo = diff.repo.clone();
+        self.open_commit_modal_for(&repo, Mode::Diff);
+    }
+
+    fn cancel_ai_generation(&mut self) {
+        if let Some(modal) = self.commit_modal.as_mut() {
+            if let Some(flag) = modal.gen_cancel.take() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            modal.generating = false;
+            modal.gen_started = None;
+            modal.gen_seq += 1;
+        }
+    }
+
+    fn close_commit_modal(&mut self) {
+        self.cancel_ai_generation();
+        let Some(modal) = self.commit_modal.take() else { return };
+        self.mode = match modal.return_mode {
+            Mode::Diff => Mode::Diff,
+            _ => Mode::List,
+        };
+        self.hover = None;
+    }
+
+    fn start_ai_commit(&mut self) {
+        let Some((repo_abs, repo_path, files, busy)) = self.commit_modal.as_ref().map(|m| {
+            (m.repo_abs.clone(), m.repo_path.clone(), m.files.clone(), m.generating || m.submitting)
+        }) else { return };
+        if busy {
+            return;
+        }
+        let selected: Vec<ChangedFile> = files
+            .iter()
+            .filter(|f| self.is_commit_file_selected(&repo_abs, &f.path))
+            .cloned()
+            .collect();
+        if selected.is_empty() {
+            if let Some(modal) = self.commit_modal.as_mut() {
+                modal.error = Some("请先勾选至少一个文件再生成提交信息".to_string());
+            }
+            return;
+        }
+        let Some(modal) = self.commit_modal.as_mut() else { return };
+        modal.gen_seq += 1;
+        let seq = modal.gen_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        modal.gen_cancel = Some(cancel.clone());
+        modal.generating = true;
+        modal.gen_started = Some(Instant::now());
+        modal.error = None;
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = acp::generate_commit_message(&cwd, &repo_path, &repo_abs, &selected, cancel);
+            let _ = tx.send(AppEvent::CommitAi { seq, result });
+        });
+    }
+
+    fn submit_commit_modal(&mut self) {
+        let Some((message, repo_abs, repo_path, files, busy)) = self.commit_modal.as_ref().map(|m| {
+            (m.message.trim().to_string(), m.repo_abs.clone(), m.repo_path.clone(), m.files.clone(), m.submitting || m.generating)
+        }) else { return };
+        if busy {
+            return;
+        }
+        if message.is_empty() {
+            if let Some(modal) = self.commit_modal.as_mut() {
+                modal.error = Some("提交信息不能为空".to_string());
+            }
+            return;
+        }
+        let paths = self.commit_selected_paths_for(&repo_abs, &files);
+        if paths.is_empty() {
+            if let Some(modal) = self.commit_modal.as_mut() {
+                modal.error = Some("请至少勾选一个文件".to_string());
+            }
+            return;
+        }
+        let all_files = self.commit_all_selected_for(&repo_abs, &files);
+        let Some(modal) = self.commit_modal.as_mut() else { return };
+        modal.submitting = true;
+        modal.error = None;
+        let tx = self.tx.clone();
+        let abs_for_thread = repo_abs.clone();
+        std::thread::spawn(move || {
+            let result = commit_selected(&abs_for_thread, &paths, &message, all_files);
+            let _ = tx.send(AppEvent::CommitDone {
+                repo_abs: abs_for_thread,
+                result,
+            });
+        });
+        let _ = repo_path;
+    }
+
+    fn handle_commit_key(&mut self, key: KeyEvent) {
+        if self.commit_modal.is_none() {
+            return;
+        }
+        if key.code == KeyCode::Esc {
+            self.close_commit_modal();
+            return;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && matches!(key.code, KeyCode::Char('g') | KeyCode::Char('G')) {
+            let generating = self.commit_modal.as_ref().map(|m| m.generating).unwrap_or(false);
+            if generating {
+                self.cancel_ai_generation();
+                self.show_toast("已取消 AI 生成", theme::MUTED);
+            } else {
+                self.start_ai_commit();
+            }
+            return;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+            self.submit_commit_modal();
+            return;
+        }
+        let submitting = self.commit_modal.as_ref().map(|m| m.submitting).unwrap_or(false);
+        if submitting {
+            return;
+        }
+        let generating = self.commit_modal.as_ref().map(|m| m.generating).unwrap_or(false);
+        if generating {
+            return;
+        }
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('\n') => {
+                if let Some(modal) = self.commit_modal.as_mut() {
+                    let byte_idx = char_to_byte(&modal.message, modal.cursor);
+                    modal.message.insert(byte_idx, '\n');
+                    modal.cursor += 1;
+                    modal.error = None;
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(modal) = self.commit_modal.as_mut() {
+                    if modal.cursor > 0 {
+                        let byte_idx = char_to_byte(&modal.message, modal.cursor - 1);
+                        let ch_len = modal.message[byte_idx..]
+                            .chars()
+                            .next()
+                            .map(|c| c.len_utf8())
+                            .unwrap_or(0);
+                        modal.message.replace_range(byte_idx..byte_idx + ch_len, "");
+                        modal.cursor -= 1;
+                        modal.error = None;
+                    }
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(modal) = self.commit_modal.as_mut() {
+                    let count = modal.message.chars().count();
+                    if modal.cursor < count {
+                        let byte_idx = char_to_byte(&modal.message, modal.cursor);
+                        let ch_len = modal.message[byte_idx..]
+                            .chars()
+                            .next()
+                            .map(|c| c.len_utf8())
+                            .unwrap_or(0);
+                        modal.message.replace_range(byte_idx..byte_idx + ch_len, "");
+                        modal.error = None;
+                    }
+                }
+            }
+            KeyCode::Left => {
+                if let Some(modal) = self.commit_modal.as_mut() {
+                    modal.cursor = modal.cursor.saturating_sub(1);
+                }
+            }
+            KeyCode::Right => {
+                if let Some(modal) = self.commit_modal.as_mut() {
+                    let count = modal.message.chars().count();
+                    if modal.cursor < count {
+                        modal.cursor += 1;
+                    }
+                }
+            }
+            KeyCode::Home => {
+                if let Some(modal) = self.commit_modal.as_mut() {
+                    let chars: Vec<char> = modal.message.chars().collect();
+                    let mut i = modal.cursor.min(chars.len());
+                    while i > 0 && chars[i - 1] != '\n' {
+                        i -= 1;
+                    }
+                    modal.cursor = i;
+                }
+            }
+            KeyCode::End => {
+                if let Some(modal) = self.commit_modal.as_mut() {
+                    let chars: Vec<char> = modal.message.chars().collect();
+                    let mut i = modal.cursor.min(chars.len());
+                    while i < chars.len() && chars[i] != '\n' {
+                        i += 1;
+                    }
+                    modal.cursor = i;
+                }
+            }
+            KeyCode::Up | KeyCode::Down => {
+                if let Some(modal) = self.commit_modal.as_mut() {
+                    let chars: Vec<char> = modal.message.chars().collect();
+                    let cur = modal.cursor.min(chars.len());
+                    let line_start = chars[..cur]
+                        .iter()
+                        .rposition(|c| *c == '\n')
+                        .map(|i| i + 1)
+                        .unwrap_or(0);
+                    let col = cur - line_start;
+                    if key.code == KeyCode::Up {
+                        if line_start > 0 {
+                            let prev_end = line_start - 1;
+                            let prev_start = chars[..prev_end]
+                                .iter()
+                                .rposition(|c| *c == '\n')
+                                .map(|i| i + 1)
+                                .unwrap_or(0);
+                            modal.cursor = (prev_start + col).min(prev_end);
+                        }
+                    } else {
+                        let next_start = chars[cur..]
+                            .iter()
+                            .position(|c| *c == '\n')
+                            .map(|i| cur + i + 1);
+                        if let Some(ns) = next_start {
+                            let next_end = chars[ns..]
+                                .iter()
+                                .position(|c| *c == '\n')
+                                .map(|i| ns + i)
+                                .unwrap_or(chars.len());
+                            modal.cursor = (ns + col).min(next_end);
+                        }
+                    }
+                }
+            }
+            KeyCode::Char(c) => {
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    || key.modifiers.contains(KeyModifiers::ALT)
+                {
+                    return;
+                }
+                if let Some(modal) = self.commit_modal.as_mut() {
+                    let byte_idx = char_to_byte(&modal.message, modal.cursor);
+                    modal.message.insert(byte_idx, c);
+                    modal.cursor += 1;
+                    modal.error = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---------- Diff / Result / Help 文本选择与复制 ----------
+
+    fn pane_lines(&self, pane: TextPane) -> &Vec<String> {
+        match pane {
+            TextPane::Diff => &self.diff_lines,
+            TextPane::Result => &self.result_lines,
+            TextPane::Help => &self.help_lines,
+        }
+    }
+
+    fn pane_view(&self, pane: TextPane) -> Option<Rect> {
+        match pane {
+            TextPane::Diff => self.diff_view,
+            TextPane::Result => self.result_view,
+            TextPane::Help => self.help_view,
+        }
+    }
+
+    fn pane_scroll(&self, pane: TextPane) -> usize {
+        match pane {
+            TextPane::Diff => self.diff_scroll,
+            TextPane::Result => self.result_scroll,
+            TextPane::Help => self.help_scroll,
+        }
+    }
+
+    fn pane_sel(&self, pane: TextPane) -> Option<DetailSelection> {
+        match pane {
+            TextPane::Diff => self.diff_sel,
+            TextPane::Result => self.result_sel,
+            TextPane::Help => self.help_sel,
+        }
+    }
+
+    fn set_pane_sel(&mut self, pane: TextPane, sel: Option<DetailSelection>) {
+        match pane {
+            TextPane::Diff => self.diff_sel = sel,
+            TextPane::Result => self.result_sel = sel,
+            TextPane::Help => self.help_sel = sel,
+        }
+    }
+
+    fn pane_label(pane: TextPane) -> &'static str {
+        match pane {
+            TextPane::Diff => "Diff 文本",
+            TextPane::Result => "结果文本",
+            TextPane::Help => "帮助文本",
+        }
+    }
+
+    fn pane_selected_text(&self, pane: TextPane) -> Option<String> {
+        sel_text(self.pane_lines(pane), self.pane_sel(pane))
+    }
+
+    fn pane_all_text(&self, pane: TextPane) -> String {
+        self.pane_lines(pane)
+            .iter()
+            .map(|l| l.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn copy_pane_selection(&mut self, pane: TextPane) -> bool {
+        if let Some(text) = self.pane_selected_text(pane) {
+            let chars = text.chars().count();
+            self.copy_with_toast(&text, &format!("{}选区（{} 字）", Self::pane_label(pane), chars));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn copy_pane_all(&mut self, pane: TextPane) {
+        let text = self.pane_all_text(pane);
+        if text.trim().is_empty() {
+            self.show_toast(&format!("没有可复制的{}", Self::pane_label(pane)), theme::MUTED);
+        } else {
+            self.copy_with_toast(&text, Self::pane_label(pane));
+        }
+    }
+
+    fn select_all_pane(&mut self, pane: TextPane) {
+        let lines_len = self.pane_lines(pane).len();
+        if lines_len == 0 {
+            return;
+        }
+        let width = self
+            .pane_view(pane)
+            .map(|r| r.width as usize)
+            .unwrap_or(1)
+            .max(1);
+        self.set_pane_sel(
+            pane,
+            Some(DetailSelection {
+                anchor_line: 0,
+                anchor_col: 0,
+                focus_line: lines_len - 1,
+                focus_col: width - 1,
+            }),
+        );
+        self.pane_drag = None;
+    }
+
+    fn current_pane(&self) -> Option<TextPane> {
+        match self.mode {
+            Mode::Diff => Some(TextPane::Diff),
+            Mode::Result => Some(TextPane::Result),
+            Mode::Help => Some(TextPane::Help),
+            _ => None,
+        }
+    }
+
+    fn clear_pane_selection(&mut self, pane: TextPane) {
+        self.set_pane_sel(pane, None);
+        if matches!(self.pane_drag, Some((p, _)) if p == pane) {
+            self.pane_drag = None;
+        }
+    }
+
+    fn open_pane_text_context(&mut self, pane: TextPane, x: u16, y: u16) {
+        let has_sel = self.pane_selected_text(pane).is_some();
+        let has_lines = !self.pane_lines(pane).is_empty();
+        let label = Self::pane_label(pane);
+        let entries = vec![
+            MenuEntry::header(label),
+            MenuEntry::item(
+                "复制选中文本",
+                "Ctrl+C",
+                MenuAction::PaneCopySelection(pane),
+                has_sel,
+                false,
+                false,
+            ),
+            MenuEntry::item(
+                "复制全部",
+                "",
+                MenuAction::PaneCopyAll(pane),
+                has_lines,
+                false,
+                false,
+            ),
+            MenuEntry::item(
+                "全选文本",
+                "Ctrl+A",
+                MenuAction::PaneSelectAll(pane),
+                has_lines,
+                false,
+                false,
+            ),
+            MenuEntry::separator(),
+            MenuEntry::item(
+                "清除选择",
+                "Esc",
+                MenuAction::PaneClearSelection(pane),
+                has_sel,
+                false,
+                false,
+            ),
+        ];
+        let selected = entries.iter().position(|e| e.is_selectable()).unwrap_or(0);
+        self.menu = Some(MenuState {
+            kind: MenuKind::Context,
+            title: label.to_string(),
+            summary: if has_sel {
+                format!("目标：已选中的{}", label)
+            } else {
+                format!("目标：{}面板", label)
+            },
+            entries,
+            selected,
+            scroll: 0,
+            x,
+            y,
+            box_rect: Rect::default(),
+            visible_rows: 8,
+            ctx: None,
+            pointer_x: x,
+            pointer_y: y,
+        });
+        self.hover = None;
+    }
+
+    fn pane_pos_from_mouse(&self, pane: TextPane, x: u16, y: u16) -> Option<(usize, usize)> {
+        let rect = self.pane_view(pane)?;
+        if rect.width == 0 || rect.height == 0 {
+            return None;
+        }
+        if !rect_contains(rect, x, y) {
+            return None;
+        }
+        let lines_len = self.pane_lines(pane).len();
+        if lines_len == 0 {
+            return None;
+        }
+        let rel_line = (y.saturating_sub(rect.y)) as usize;
+        let line = self.pane_scroll(pane) + rel_line;
+        if line >= lines_len {
+            return None;
+        }
+        let col = (x.saturating_sub(rect.x) as usize).min(rect.width as usize - 1);
+        Some((line, col))
+    }
+
+    fn try_start_pane_drag(&mut self, x: u16, y: u16) -> bool {
+        if self.busy || self.input.is_some() || self.menu.is_some() || self.picker.is_some() {
+            return false;
+        }
+        let pane = match self.mode {
+            Mode::Diff => TextPane::Diff,
+            Mode::Result => TextPane::Result,
+            Mode::Help => TextPane::Help,
+            _ => return false,
+        };
+        let Some((line, col)) = self.pane_pos_from_mouse(pane, x, y) else { return false };
+        self.set_pane_sel(
+            pane,
+            Some(DetailSelection {
+                anchor_line: line,
+                anchor_col: col,
+                focus_line: line,
+                focus_col: col,
+            }),
+        );
+        self.pane_drag = Some((pane, false));
+        self.hover = None;
+        true
+    }
+
+    fn update_pane_drag(&mut self, x: u16, y: u16) {
+        let Some((pane, _)) = self.pane_drag else { return };
+        let Some((line, col)) = self.pane_pos_from_mouse(pane, x, y) else { return };
+        if let Some(sel) = self.pane_sel(pane) {
+            let mut new_sel = sel;
+            new_sel.focus_line = line;
+            new_sel.focus_col = col;
+            self.set_pane_sel(pane, Some(new_sel));
+            self.pane_drag = Some((pane, true));
+        }
+    }
+
+    fn finish_pane_drag(&mut self) {
+        let Some((pane, moved)) = self.pane_drag.take() else { return };
+        if !moved && sel_range(self.pane_sel(pane)).is_none() {
+            self.set_pane_sel(pane, None);
+        }
+    }
+
+    fn toggle_diff_file_check(&mut self, idx: usize) {
+        let Some(diff) = self.diff.as_ref() else { return };
+        let Some(file) = diff.files.get(idx) else { return };
+        let abs = diff.repo.abs_path.clone();
+        let path = file.path.clone();
+        self.toggle_commit_file(&abs, &path);
+    }
+
+    fn toggle_diff_all_checks(&mut self) {
+        let Some(diff) = self.diff.as_ref() else { return };
+        let abs = diff.repo.abs_path.clone();
+        let files = diff.files.clone();
+        let all = self.commit_all_selected_for(&abs, &files);
+        self.set_commit_all(&abs, !all);
+    }
+}
+
+fn sel_range(sel: Option<DetailSelection>) -> Option<(usize, usize, usize, usize)> {
+    let sel = sel?;
+    let mut a = (sel.anchor_line, sel.anchor_col);
+    let mut b = (sel.focus_line, sel.focus_col);
+    if a > b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    if a == b {
+        return None;
+    }
+    Some((a.0, a.1, b.0, b.1))
+}
+
+pub fn sel_cols_from(sel: Option<DetailSelection>, line_idx: usize, width: usize) -> Option<(usize, usize)> {
+    let (sl, sc, el, ec) = sel_range(sel)?;
+    if line_idx < sl || line_idx > el || width == 0 {
+        return None;
+    }
+    let start = if line_idx == sl { sc } else { 0 };
+    let end = if line_idx == el { ec + 1 } else { width };
+    let start = start.min(width);
+    let end = end.min(width);
+    if start < end {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+fn sel_text(lines: &[String], sel: Option<DetailSelection>) -> Option<String> {
+    let (sl, sc, el, ec) = sel_range(sel)?;
+    if lines.is_empty() {
+        return None;
+    }
+    let last = el.min(lines.len() - 1);
+    if sl > last {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for i in sl..=last {
+        let line = &lines[i];
+        let start = if i == sl { sc } else { 0 };
+        let end = if i == el { ec + 1 } else { usize::MAX };
+        let mut col = 0usize;
+        let mut piece = String::new();
+        for ch in line.chars() {
+            let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if w == 0 {
+                if col > start && col <= end {
+                    piece.push(ch);
+                }
+            } else if col + w > start && col < end {
+                piece.push(ch);
+            }
+            col += w;
+            if col >= end {
+                break;
+            }
+        }
+        out.push(piece.trim_end().to_string());
+    }
+    let text = out.join("\n");
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
     }
 }
 

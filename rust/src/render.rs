@@ -5,6 +5,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::actions::{actions, find_action, unavailable_reason};
+use crate::app::sel_cols_from;
 use crate::app::{
     help_content, App, ContextTarget, HelpLineKind, HitId, HitRegion, MenuKind, Mode, PickerKind,
     ScrollArea,
@@ -89,6 +90,7 @@ impl App {
             Mode::Picker => {
                 self.draw_list_body(frame, body_rect);
             }
+            Mode::Commit => self.draw_commit(frame, body_rect),
         }
 
         // 输入框区域
@@ -235,6 +237,10 @@ impl App {
                     " ↑↓ 滚动 Esc 关闭",
                 ),
                 Mode::Picker => (" ↑↓ 选择 · Enter 确认 · Esc 取消", " ↑↓ Enter Esc"),
+                Mode::Commit => (
+                    " 输入提交信息 · Ctrl+G AI 生成 · Ctrl+S 提交 · Esc 取消 · 点击复选框选择文件",
+                    " Ctrl+G AI Ctrl+S 提交 Esc 取消",
+                ),
             }
         };
         if display_width(full) <= width {
@@ -830,18 +836,50 @@ impl App {
                         ));
                     }
                 } else {
+                    let selected_paths = self.commit_selected_paths_for(&repo.abs_path, &repo.changes);
+                    let selected_count = selected_paths.len();
+                    let all_selected = selected_count == repo.changes.len();
+                    let commit_hover = matches!(&self.hover, Some(HitId::DetailAction("commit")));
+                    let commit_bg = if commit_hover { theme::HOVER_BUTTON_BG } else { theme::BUTTON_BG };
+                    let commit_label = format!(
+                        " [ 提交选中 {}/{} 个文件 (c) ]",
+                        selected_count,
+                        repo.changes.len()
+                    );
+                    lines.push((
+                        Line::from(vec![Span::styled(
+                            fit(&commit_label, inner.width as usize),
+                            Style::default()
+                                .fg(theme::BRIGHT)
+                                .bg(commit_bg)
+                                .add_modifier(Modifier::BOLD),
+                        )]),
+                        Some((HitId::DetailAction("commit"), commit_bg)),
+                    ));
+                    let all_hover = matches!(&self.hover, Some(HitId::DetailAction("all")));
+                    let all_bg = if all_hover { theme::HOVER_BUTTON_BG } else { theme::BUTTON_BG };
+                    let all_label = if all_selected { " [ 取消全选 ]" } else { " [ 全选文件 ]" };
+                    lines.push((
+                        Line::from(vec![Span::styled(
+                            fit(all_label, inner.width as usize),
+                            Style::default().fg(theme::BRIGHT).bg(all_bg),
+                        )]),
+                        Some((HitId::DetailAction("all"), all_bg)),
+                    ));
                     lines.push((
                         Line::from(vec![
                             sp_bold(format!(" 变更文件 ({})", repo.changes.len()), theme::BRIGHT),
-                            sp("  · 点击文件查看 diff", theme::MUTED),
+                            sp(format!(" · 已选 {} · 点击文件查看 diff", selected_count), theme::MUTED),
                         ]),
                         None,
                     ));
                     let max_files = repo.changes.len().min(200);
                     for i in 0..max_files {
                         let file = &repo.changes[i];
-                        let hovered = matches!(&self.hover, Some(HitId::DetailFile(idx)) if *idx == i);
-                        let prefix = if hovered { "▸ " } else { "  " };
+                        let checked = self.is_commit_file_selected(&repo.abs_path, &file.path);
+                        let hovered_file = matches!(&self.hover, Some(HitId::DetailFile(idx)) if *idx == i);
+                        let hovered_check = matches!(&self.hover, Some(HitId::DetailCheck(idx)) if *idx == i);
+                        let hovered = hovered_file || hovered_check;
                         let color = if file.xy == "??" {
                             theme::MUTED
                         } else if file.xy.chars().next().map(|c| c != '.').unwrap_or(false) {
@@ -849,9 +887,10 @@ impl App {
                         } else {
                             theme::YELLOW
                         };
+                        let mark = if checked { "✓" } else { " " };
                         let label = format!(
-                            "{}{}{}",
-                            prefix,
+                            " [{}] {}{}",
+                            mark,
                             pad_right(&file.xy, 3),
                             file.path
                         );
@@ -991,7 +1030,17 @@ impl App {
                 }
             }
             if let Some((id, _)) = hit {
+                let check_idx = match &id {
+                    HitId::DetailFile(idx) if inner.width >= 6 => Some(*idx),
+                    _ => None,
+                };
                 self.hit_regions.push(HitRegion { rect, id });
+                if let Some(idx) = check_idx {
+                    self.hit_regions.push(HitRegion {
+                        rect: Rect::new(inner.x + 1, y, 5, 1),
+                        id: HitId::DetailCheck(idx),
+                    });
+                }
             }
         }
     }
@@ -1015,6 +1064,8 @@ impl App {
             ("pgdn".into(), "下页 PgDn".into(), false),
             ("top".into(), "顶部 g".into(), false),
             ("bottom".into(), "底部 G".into(), false),
+            ("all".into(), "全选 a".into(), false),
+            ("commit".into(), "提交… c".into(), false),
         ];
         let avail = (rect.width as usize).saturating_sub(2);
         let (visible, more_x, hidden) = Self::layout_buttons(&labels, None, avail);
@@ -1056,7 +1107,12 @@ impl App {
             return;
         };
         // 左侧文件列表
-        let file_title = format!("变更文件 ({})", diff.files.len());
+        let selected_files_count = diff
+            .files
+            .iter()
+            .filter(|f| self.is_commit_file_selected(&diff.repo.abs_path, &f.path))
+            .count();
+        let file_title = format!("变更文件 ({}) · 已选 {}", diff.files.len(), selected_files_count);
         let left_blk = block(&file_title, theme::BORDER, theme::PANEL, BorderType::Plain);
         let left_inner = left_blk.inner(left_rect);
         frame.render_widget(left_blk, left_rect);
@@ -1078,7 +1134,7 @@ impl App {
                 d.file_scroll = fscroll;
             }
             let hover_idx = match &self.hover {
-                Some(HitId::DiffFile(i)) => Some(*i),
+                Some(HitId::DiffFile(i)) | Some(HitId::DiffCheck(i)) => Some(*i),
                 _ => None,
             };
             for vis in 0..file_h {
@@ -1114,8 +1170,26 @@ impl App {
                 };
                 let path_color = if is_sel || is_hover { theme::BRIGHT } else { theme::TEXT };
                 let inner_w = left_inner.width as usize;
-                let path_w = inner_w.saturating_sub(4).max(1);
-                let text = format!("{} {} {}", marker, pad_right(&file.xy, 2), truncate(&file.path, path_w));
+                let path_w = inner_w.saturating_sub(8).max(1);
+                let checked = self.diff.as_ref().map(|d| {
+                    self.is_commit_file_selected(&d.repo.abs_path, &file.path)
+                }).unwrap_or(true);
+                let mark = if checked { "✓" } else { " " };
+                let check_hover = matches!(&self.hover, Some(HitId::DiffCheck(i)) if *i == idx);
+                let check_fg = if check_hover {
+                    theme::ACCENT
+                } else if checked {
+                    theme::GREEN
+                } else {
+                    theme::MUTED
+                };
+                let text = format!(
+                    "{} [{}] {} {}",
+                    marker,
+                    mark,
+                    pad_right(&file.xy, 2),
+                    truncate(&file.path, path_w)
+                );
                 let text = fit(&text, inner_w);
                 let line = Line::from(vec![
                     sp_bg(text, path_color, bg),
@@ -1125,12 +1199,27 @@ impl App {
                     Paragraph::new(line).style(Style::default().bg(bg)),
                     Rect::new(left_inner.x, y, inner_w as u16, 1),
                 );
-                // xy 颜色覆盖简化：整行用 path_color；保持可读
+                // 复选框单独着色
+                if inner_w >= 5 {
+                    let buf = frame.buffer_mut();
+                    for col in 2..5usize {
+                        if let Some(cell) = buf.cell_mut((left_inner.x + col as u16, y)) {
+                            cell.set_fg(check_fg);
+                            cell.set_bg(bg);
+                        }
+                    }
+                }
                 let _ = xy_color;
                 self.hit_regions.push(HitRegion {
                     rect: Rect::new(left_inner.x, y, inner_w as u16, 1),
                     id: HitId::DiffFile(idx),
                 });
+                if inner_w >= 5 {
+                    self.hit_regions.push(HitRegion {
+                        rect: Rect::new(left_inner.x + 2, y, 3, 1),
+                        id: HitId::DiffCheck(idx),
+                    });
+                }
             }
             let track = Rect::new(left_inner.x + left_inner.width - 1, left_inner.y, 1, left_inner.height);
             self.draw_scrollbar(
@@ -1208,6 +1297,16 @@ impl App {
         }
         self.diff_max_scroll = max_scroll;
         self.diff_scroll = scroll;
+        self.diff_view = Some(Rect::new(
+            right_inner.x,
+            right_inner.y,
+            right_w as u16,
+            right_inner.height,
+        ));
+        self.diff_lines = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|sp| sp.content.as_ref()).collect::<String>())
+            .collect();
         for vis in 0..view_h {
             let idx = scroll + vis;
             let Some(line) = lines.get(idx) else { break };
@@ -1216,6 +1315,17 @@ impl App {
                 Paragraph::new(line.clone()).style(Style::default().bg(theme::PANEL)),
                 Rect::new(right_inner.x, y, right_w as u16, 1),
             );
+            if let Some((start, end)) = sel_cols_from(self.diff_sel, idx, right_w) {
+                let buf = frame.buffer_mut();
+                for col in start..end {
+                    if col < right_w {
+                        if let Some(cell) = buf.cell_mut((right_inner.x + col as u16, y)) {
+                            cell.set_bg(theme::TEXT_SELECTED_BG);
+                            cell.set_fg(theme::BRIGHT);
+                        }
+                    }
+                }
+            }
         }
         if right_inner.width > 0 {
             let track = Rect::new(
@@ -1325,13 +1435,30 @@ impl App {
         }
         let scroll = self.help_scroll;
         let content_w = inner.width.saturating_sub(1).max(1);
+        self.help_view = Some(Rect::new(inner.x, inner.y, content_w, inner.height));
+        self.help_lines = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|sp| sp.content.as_ref()).collect::<String>())
+            .collect();
         for vis in 0..view_h {
             let idx = scroll + vis;
             let Some(line) = lines.get(idx) else { break };
+            let y = inner.y + vis as u16;
             frame.render_widget(
                 Paragraph::new(line.clone()).style(Style::default().bg(theme::OVERLAY_BG)),
-                Rect::new(inner.x, inner.y + vis as u16, content_w, 1),
+                Rect::new(inner.x, y, content_w, 1),
             );
+            if let Some((start, end)) = sel_cols_from(self.help_sel, idx, content_w as usize) {
+                let buf = frame.buffer_mut();
+                for col in start..end {
+                    if col < content_w as usize {
+                        if let Some(cell) = buf.cell_mut((inner.x + col as u16, y)) {
+                            cell.set_bg(theme::TEXT_SELECTED_BG);
+                            cell.set_fg(theme::BRIGHT);
+                        }
+                    }
+                }
+            }
         }
         if inner.width > 0 {
             let track = Rect::new(inner.x + inner.width - 1, inner.y, 1, inner.height);
@@ -1630,13 +1757,35 @@ impl App {
             self.result_scroll = max_scroll;
         }
         let scroll = self.result_scroll;
+        self.result_view = Some(Rect::new(
+            content_rect.x,
+            content_rect.y,
+            content_w as u16,
+            content_rect.height,
+        ));
+        self.result_lines = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|sp| sp.content.as_ref()).collect::<String>())
+            .collect();
         for vis in 0..view_h {
             let idx = scroll + vis;
             let Some(line) = lines.get(idx) else { break };
+            let y = content_rect.y + vis as u16;
             frame.render_widget(
                 Paragraph::new(line.clone()).style(Style::default().bg(theme::PANEL)),
-                Rect::new(content_rect.x, content_rect.y + vis as u16, content_w as u16, 1),
+                Rect::new(content_rect.x, y, content_w as u16, 1),
             );
+            if let Some((start, end)) = sel_cols_from(self.result_sel, idx, content_w) {
+                let buf = frame.buffer_mut();
+                for col in start..end {
+                    if col < content_w {
+                        if let Some(cell) = buf.cell_mut((content_rect.x + col as u16, y)) {
+                            cell.set_bg(theme::TEXT_SELECTED_BG);
+                            cell.set_fg(theme::BRIGHT);
+                        }
+                    }
+                }
+            }
         }
         if content_rect.width > 0 {
             let track = Rect::new(
@@ -1739,6 +1888,286 @@ impl App {
         let _ = inner_w;
     }
 
+
+    fn draw_commit(&mut self, frame: &mut Frame, area: Rect) {
+        let Some(modal) = self.commit_modal.clone() else { return };
+        let box_w = ((area.width as usize * 84) / 100)
+            .clamp(50, 110)
+            .min(area.width.saturating_sub(2) as usize) as u16;
+        let box_h = ((area.height as usize * 88) / 100)
+            .clamp(14, 30)
+            .min(area.height.saturating_sub(2) as usize) as u16;
+        let left = area.x + (area.width.saturating_sub(box_w)) / 2;
+        let top = area.y + (area.height.saturating_sub(box_h)) / 2;
+        let box_rect = Rect::new(left, top, box_w, box_h);
+        if let Some(m) = self.commit_modal.as_mut() {
+            m.box_rect = box_rect;
+        }
+        frame.render_widget(Clear, box_rect);
+        let title = format!("提交改动 · {}", modal.repo_path);
+        let blk = block(
+            &truncate(&title, box_w.saturating_sub(4) as usize),
+            theme::ACCENT,
+            theme::OVERLAY_BG,
+            BorderType::Double,
+        );
+        let inner = blk.inner(box_rect);
+        frame.render_widget(blk, box_rect);
+        let inner_w = inner.width as usize;
+        let inner_h = inner.height as usize;
+        if inner_w < 10 || inner_h < 6 {
+            return;
+        }
+        let selected_count = modal
+            .files
+            .iter()
+            .filter(|f| self.is_commit_file_selected(&modal.repo_abs, &f.path))
+            .count();
+        let all_selected = selected_count == modal.files.len() && !modal.files.is_empty();
+
+        // 布局：0 摘要，1 文件头，2..2+fh 文件，分隔，提交信息标签，消息区，状态，按钮
+        let file_rows = modal
+            .files
+            .len()
+            .min(5)
+            .min(inner_h.saturating_sub(8).max(1));
+        let msg_h = inner_h.saturating_sub(file_rows + 6).clamp(1, 8);
+        let mut y = inner.y;
+        let summary = format!(
+            " 已选 {}/{} 个文件 · 点击复选框切换（默认全选）",
+            selected_count,
+            modal.files.len()
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![sp_bold(
+                truncate(&summary, inner_w),
+                theme::BRIGHT,
+            )]))
+            .style(Style::default().bg(theme::OVERLAY_BG)),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        y += 1;
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![sp(
+                format!(
+                    " 文件 ({} 个{})",
+                    modal.files.len(),
+                    if modal.files.len() > file_rows {
+                        format!("，显示前 {}", file_rows)
+                    } else {
+                        String::new()
+                    }
+                ),
+                theme::MUTED,
+            )]))
+            .style(Style::default().bg(theme::OVERLAY_BG)),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        y += 1;
+        let start_f = modal.file_scroll.min(modal.files.len().saturating_sub(file_rows));
+        for vis in 0..file_rows {
+            let idx = start_f + vis;
+            let Some(file) = modal.files.get(idx) else { break };
+            let checked = self.is_commit_file_selected(&modal.repo_abs, &file.path);
+            let is_hover = matches!(&self.hover, Some(HitId::CommitCheck(i)) if *i == idx);
+            let bg = if is_hover { theme::HOVER_BG } else { theme::OVERLAY_BG };
+            let mark = if checked { "✓" } else { " " };
+            let text = format!(
+                " [{}] {} {}",
+                mark,
+                pad_right(&file.xy, 3),
+                truncate(&file.path, inner_w.saturating_sub(8))
+            );
+            let line = Line::from(vec![Span::styled(
+                fit(&text, inner_w),
+                Style::default()
+                    .fg(if is_hover { theme::BRIGHT } else { theme::TEXT })
+                    .bg(bg),
+            )]);
+            frame.render_widget(
+                Paragraph::new(line).style(Style::default().bg(bg)),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+            if checked {
+                let buf = frame.buffer_mut();
+                if let Some(cell) = buf.cell_mut((inner.x + 2, y)) {
+                    cell.set_fg(theme::GREEN);
+                }
+            }
+            self.hit_regions.push(HitRegion {
+                rect: Rect::new(inner.x, y, inner.width, 1),
+                id: HitId::CommitCheck(idx),
+            });
+            y += 1;
+        }
+        // 分隔线
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![sp(
+                "─".repeat(inner_w),
+                theme::BORDER,
+            )]))
+            .style(Style::default().bg(theme::OVERLAY_BG)),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        y += 1;
+        // 提交信息标题 + AI 状态
+        let mut title_spans = vec![sp_bold(" 提交信息", theme::BRIGHT)];
+        if modal.generating {
+            let elapsed = modal
+                .gen_started
+                .map(|t| t.elapsed().as_secs())
+                .unwrap_or(0);
+            title_spans.push(sp(
+                format!("  · AI 生成中… {}s（Ctrl+G 取消）", elapsed),
+                theme::YELLOW,
+            ));
+        } else {
+            title_spans.push(sp("  · Ctrl+G AI 生成 · Ctrl+S 提交", theme::MUTED));
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(title_spans))
+                .style(Style::default().bg(theme::OVERLAY_BG)),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        y += 1;
+        let msg_rect = Rect::new(inner.x, y, inner.width, msg_h as u16);
+        if let Some(m) = self.commit_modal.as_mut() {
+            m.msg_rect = msg_rect;
+        }
+        self.hit_regions.push(HitRegion {
+            rect: msg_rect,
+            id: HitId::CommitInput,
+        });
+        // 光标位置
+        let mut cursor_line = 0usize;
+        let mut cursor_col_chars = 0usize;
+        let chars: Vec<char> = modal.message.chars().collect();
+        let cur = modal.cursor.min(chars.len());
+        for &ch in &chars[..cur] {
+            if ch == '\n' {
+                cursor_line += 1;
+                cursor_col_chars = 0;
+            } else {
+                cursor_col_chars += 1;
+            }
+        }
+        let msg_lines: Vec<&str> = modal.message.split('\n').collect();
+        let line_offset = cursor_line.saturating_sub(msg_h.saturating_sub(1));
+        let text_w = inner_w.saturating_sub(2).max(1);
+        for vis in 0..msg_h {
+            let idx = line_offset + vis;
+            let ly = msg_rect.y + vis as u16;
+            let content = if modal.message.is_empty() && idx == 0 {
+                Line::from(vec![sp(
+                    " 输入提交信息（支持多行，Enter 换行）",
+                    theme::DIM,
+                )])
+            } else if let Some(line_text) = msg_lines.get(idx) {
+                let lc: Vec<char> = line_text.chars().collect();
+                let start_char = if idx == cursor_line && cursor_col_chars >= text_w {
+                    cursor_col_chars + 1 - text_w
+                } else {
+                    0
+                };
+                let shown: String = lc.iter().skip(start_char).take(text_w).collect();
+                Line::from(vec![sp(format!(" {}", shown), theme::BRIGHT)])
+            } else {
+                Line::from("")
+            };
+            frame.render_widget(
+                Paragraph::new(content)
+                    .style(Style::default().bg(theme::PANEL).fg(theme::BRIGHT)),
+                Rect::new(inner.x, ly, inner.width, 1),
+            );
+        }
+        if cursor_line >= line_offset && cursor_line < line_offset + msg_h {
+            let before: String = chars[..cur]
+                .iter()
+                .rev()
+                .take_while(|c| **c != '\n')
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let before_cols = display_width(&before);
+            let visible_col = before_cols.saturating_sub(if before_cols >= text_w {
+                before_cols + 1 - text_w
+            } else {
+                0
+            });
+            let cx = inner.x + 1 + visible_col.min(inner_w.saturating_sub(2)) as u16;
+            let cy = msg_rect.y + (cursor_line - line_offset) as u16;
+            self.input_cursor_pos = Some((cx, cy));
+        }
+        y += msg_h as u16;
+        // 状态/错误行
+        let status_line = if let Some(err) = &modal.error {
+            Line::from(vec![sp(format!(" ✕ {}", truncate(err, inner_w.saturating_sub(3))), theme::RED)])
+        } else if modal.submitting {
+            Line::from(vec![sp(" 正在提交…", theme::YELLOW)])
+        } else if modal.generating {
+            Line::from(vec![sp(" 等待 AI 生成提交信息…（Esc 取消整个弹窗）", theme::YELLOW)])
+        } else {
+            Line::from(vec![sp(" 提示：先选择文件，再输入或生成提交信息后提交", theme::MUTED)])
+        };
+        frame.render_widget(
+            Paragraph::new(status_line).style(Style::default().bg(theme::OVERLAY_BG)),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+        y += 1;
+        // 按钮行
+        let btn_y = (y).min(inner.y + inner.height.saturating_sub(1));
+        let buttons: Vec<(&str, &str, bool, bool)> = vec![
+            ("all", " 全选 ", !all_selected && !modal.submitting, false),
+            ("none", " 全不选 ", selected_count > 0 && !modal.submitting, false),
+            ("ai", " AI 生成 ^G ", !modal.generating && !modal.submitting, false),
+            ("submit", " 提交 ^S ", !modal.submitting && !modal.generating, false),
+            ("cancel", " 取消 Esc ", true, true),
+        ];
+        let gap = 1u16;
+        let widths: Vec<u16> = buttons
+            .iter()
+            .map(|(_, l, _, _)| (display_width(l) + 2) as u16)
+            .collect();
+        let total_w: u16 = widths.iter().sum::<u16>() + gap * (buttons.len() as u16 - 1);
+        let mut bx = inner.x + inner.width.saturating_sub(total_w) / 2;
+        for (i, (key, label, enabled, _)) in buttons.iter().enumerate() {
+            let w = widths[i];
+            let hovered = (*key == "all" && matches!(&self.hover, Some(HitId::CommitAll)))
+                || (*key == "none" && matches!(&self.hover, Some(HitId::CommitNone)))
+                || (*key == "ai" && matches!(&self.hover, Some(HitId::CommitAi)))
+                || (*key == "submit" && matches!(&self.hover, Some(HitId::CommitSubmit)))
+                || (*key == "cancel" && matches!(&self.hover, Some(HitId::CommitCancel)));
+            let active = *enabled && (*key == "submit" || *key == "ai");
+            let danger = *key == "cancel";
+            if *enabled {
+                self.draw_button(frame, bx, btn_y, w, label, active, danger, hovered);
+            } else {
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![Span::styled(
+                        fit(label, w as usize),
+                        Style::default().fg(theme::DIM).bg(theme::OVERLAY_BG),
+                    )])),
+                    Rect::new(bx, btn_y, w, 1),
+                );
+            }
+            let id = match *key {
+                "all" => HitId::CommitAll,
+                "none" => HitId::CommitNone,
+                "ai" => HitId::CommitAi,
+                "submit" => HitId::CommitSubmit,
+                _ => HitId::CommitCancel,
+            };
+            if *enabled {
+                self.hit_regions.push(HitRegion {
+                    rect: Rect::new(bx, btn_y, w, 1),
+                    id,
+                });
+            }
+            bx += w + gap;
+        }
+    }
+
     fn draw_picker(&mut self, frame: &mut Frame, area: Rect) {
         let Some(p) = self.picker.clone() else { return };
         let term_w = area.width.max(30);
@@ -1773,8 +2202,6 @@ impl App {
         // 列表区域
         let list_y = inner.y + 1;
         let list_h = inner.height.saturating_sub(2) as usize;
-        let buttons_h = 1u16;
-        let list_h = list_h.saturating_sub(buttons_h as usize);
         let list_rect = Rect::new(inner.x, list_y, inner.width, list_h as u16);
         let content_w = inner_w.saturating_sub(1);
         if p.items.is_empty() {
