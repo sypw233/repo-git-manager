@@ -8,7 +8,7 @@ use crate::actions::{actions, find_action, unavailable_reason};
 use crate::app::sel_cols_from;
 use crate::app::{
     help_content, App, ContextTarget, HelpLineKind, HitId, HitRegion, MenuKind, Mode, PickerKind,
-    ScrollArea,
+    ScrollArea, SettingField,
 };
 use crate::store::RepoStore;
 use crate::text::{display_width, fit, pad_left, pad_right, truncate, wrap_text};
@@ -91,6 +91,7 @@ impl App {
                 self.draw_list_body(frame, body_rect);
             }
             Mode::Commit => self.draw_commit(frame, body_rect),
+            Mode::Settings => self.draw_settings(frame, body_rect),
         }
 
         // 输入框区域
@@ -240,6 +241,10 @@ impl App {
                 Mode::Commit => (
                     " 输入提交信息 · Ctrl+G AI 生成 · Ctrl+S 提交 · Esc 取消 · 点击复选框选择文件",
                     " Ctrl+G AI Ctrl+S 提交 Esc 取消",
+                ),
+                Mode::Settings => (
+                    " ↑↓ 选择设置项 · Enter 编辑/切换 · r 刷新模型 · Esc 关闭 · 支持鼠标点击/滚轮",
+                    " ↑↓ Enter 编辑 Esc 关闭",
                 ),
             }
         };
@@ -578,7 +583,7 @@ impl App {
                     let all_selected = !repos.is_empty() && selected_count == repos.len();
                     let some_selected = selected_count > 0 && !all_selected;
                     let marker = if all_selected {
-                        "[x] "
+                        "[✓] "
                     } else if some_selected {
                         "[-] "
                     } else {
@@ -627,7 +632,7 @@ impl App {
                 }
                 ListRow::Repo { repo, depth, .. } => {
                     let selected = self.store.selection.contains(&repo.abs_path);
-                    let marker = if selected { "[x] " } else { "[ ] " };
+                    let marker = if selected { "[✓] " } else { "[ ] " };
                     let checkbox_hover = matches!(&self.hover, Some(HitId::ListSel(i)) if *i == idx);
                     let marker_color = if checkbox_hover {
                         theme::BRIGHT
@@ -2165,6 +2170,167 @@ impl App {
                 });
             }
             bx += w + gap;
+        }
+    }
+
+    fn draw_settings(&mut self, frame: &mut Frame, area: Rect) {
+        let term_w = area.width.max(30);
+        let term_h = area.height.max(10);
+        let box_w = 28u16
+            .max(((term_w as usize * 82) / 100).clamp(56, 104) as u16)
+            .min(term_w.saturating_sub(2));
+        let box_h = 12u16
+            .max(((term_h as usize * 88) / 100).clamp(14, 24) as u16)
+            .min(term_h.saturating_sub(2));
+        let left = area.x + (term_w.saturating_sub(box_w)) / 2;
+        let top = area.y + (term_h.saturating_sub(box_h)) / 2;
+        let box_rect = Rect::new(left, top, box_w, box_h);
+        self.settings.box_rect = box_rect;
+        frame.render_widget(Clear, box_rect);
+        let blk = block("设置 · repo-git-manager", theme::ACCENT, theme::OVERLAY_BG, BorderType::Double);
+        let inner = blk.inner(box_rect);
+        frame.render_widget(blk, box_rect);
+        let inner_w = inner.width as usize;
+        let inner_h = inner.height as usize;
+        if inner_w < 12 || inner_h < 6 {
+            return;
+        }
+        let config_path = crate::config::display_config_path();
+        let summary = format!(" 配置：{} · 修改立即保存生效", config_path);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![sp_bold(
+                truncate(&summary, inner_w),
+                theme::BRIGHT,
+            )]))
+            .style(Style::default().bg(theme::OVERLAY_BG)),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+        let header = " 设置项（↑↓ 选择 · Enter 编辑/切换 · 模型列表通过 ACP 获取）";
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![sp(truncate(header, inner_w), theme::MUTED)]))
+                .style(Style::default().bg(theme::OVERLAY_BG)),
+            Rect::new(inner.x, inner.y + 1, inner.width, 1),
+        );
+        let rows_y = inner.y + 2;
+        let rows_h = inner_h.saturating_sub(5).max(1);
+        self.settings.view_h = rows_h;
+        let fields = SettingField::ALL;
+        let max_scroll = fields.len().saturating_sub(rows_h);
+        if self.settings.scroll > max_scroll {
+            self.settings.scroll = max_scroll;
+        }
+        self.settings.max_scroll = max_scroll;
+        let scroll = self.settings.scroll;
+        let has_scrollbar = fields.len() > rows_h && inner.width > 4;
+        let content_w = inner_w.saturating_sub(if has_scrollbar { 1 } else { 0 }).max(1);
+        let label_w = 16usize.min(content_w.saturating_sub(6)).max(6);
+        for vis in 0..rows_h {
+            let idx = scroll + vis;
+            let Some(&field) = fields.get(idx) else { break };
+            let row_y = rows_y + vis as u16;
+            let selected = idx == self.settings.selected;
+            let hovered = matches!(&self.hover, Some(HitId::SettingsRow(i)) if *i == idx);
+            let bg = if selected {
+                theme::HOVER_BG
+            } else if hovered {
+                theme::PANEL
+            } else {
+                theme::OVERLAY_BG
+            };
+            let marker = if selected { "▸ " } else { "  " };
+            let marker_color = if selected { theme::ACCENT } else { theme::DIM };
+            let label = pad_right(field.label(), label_w);
+            let value = self.setting_value(field);
+            let hint = self.setting_hint(field);
+            let mut spans: Vec<Span> = vec![
+                sp_bg(marker, marker_color, bg),
+                sp_bg(label, if selected { theme::BRIGHT } else { theme::TEXT }, bg),
+                sp_bg("  ", theme::MUTED, bg),
+            ];
+            let used = 2 + label_w + 2;
+            let avail = content_w.saturating_sub(used);
+            let value_w = display_width(&value).min(avail.max(1));
+            let value_text = fit(&truncate(&value, avail.max(1)), value_w.max(1));
+            let value_color = match field {
+                SettingField::DefaultDirtyOnly | SettingField::AutoRemote => {
+                    if value == "开" { theme::GREEN } else { theme::MUTED }
+                }
+                _ => {
+                    if selected { theme::ACCENT } else { theme::TEXT }
+                }
+            };
+            spans.push(sp_bg(value_text, value_color, bg));
+            let remaining = content_w.saturating_sub(used + value_w + 2);
+            if remaining >= 6 {
+                let htext = truncate(&hint, remaining);
+                spans.push(sp_bg(format!("  {}", fit(&htext, remaining)), theme::MUTED, bg));
+            }
+            let line = Line::from(spans);
+            frame.render_widget(
+                Paragraph::new(line).style(Style::default().bg(bg)),
+                Rect::new(inner.x, row_y, content_w as u16, 1),
+            );
+            self.hit_regions.push(HitRegion {
+                rect: Rect::new(inner.x, row_y, inner.width, 1),
+                id: HitId::SettingsRow(idx),
+            });
+        }
+        if has_scrollbar {
+            let track = Rect::new(
+                inner.x + inner.width - 1,
+                rows_y,
+                1,
+                rows_h as u16,
+            );
+            self.draw_scrollbar(
+                frame,
+                track,
+                fields.len(),
+                rows_h,
+                scroll,
+                ScrollArea::Settings,
+                theme::OVERLAY_BG,
+            );
+        }
+        // 底部提示行
+        let hint_y = rows_y + rows_h as u16;
+        let hint_text = if let Some(&field) = fields.get(self.settings.selected) {
+            format!(
+                " 当前项：{} · {}",
+                field.label(),
+                self.setting_hint(field)
+            )
+        } else {
+            String::new()
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![sp(truncate(&hint_text, inner_w), theme::MUTED)]))
+                .style(Style::default().bg(theme::OVERLAY_BG)),
+            Rect::new(inner.x, hint_y.min(inner.y + inner.height - 1), inner.width, 1),
+        );
+        // 按钮行
+        let btn_y = inner.y + inner.height.saturating_sub(1);
+        let refresh_hover = matches!(&self.hover, Some(HitId::SettingsRefreshModels));
+        let close_hover = matches!(&self.hover, Some(HitId::SettingsClose));
+        let close_label = " 关闭 Esc ";
+        let refresh_label = " 刷新模型 r ";
+        let close_w = (display_width(close_label) + 2) as u16;
+        let refresh_w = (display_width(refresh_label) + 2) as u16;
+        let gap = 2u16;
+        let total_w = refresh_w + gap + close_w;
+        let mut bx = inner.x + inner.width.saturating_sub(total_w) / 2;
+        if total_w <= inner.width {
+            self.draw_button(frame, bx, btn_y, refresh_w, refresh_label, false, false, refresh_hover);
+            self.hit_regions.push(HitRegion {
+                rect: Rect::new(bx, btn_y, refresh_w, 1),
+                id: HitId::SettingsRefreshModels,
+            });
+            bx += refresh_w + gap;
+            self.draw_button(frame, bx, btn_y, close_w, close_label, false, true, close_hover);
+            self.hit_regions.push(HitRegion {
+                rect: Rect::new(bx, btn_y, close_w, 1),
+                id: HitId::SettingsClose,
+            });
         }
     }
 

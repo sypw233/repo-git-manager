@@ -27,9 +27,15 @@ TUI 仓库批量管理工具：自动扫描目录树下所有 Git 仓库，以�
 - **分支与提交选择器**：Checkout 可选择分支（含加载更多、刷新、手动输入）；Reset --hard 默认加载最近 10 条提交，支持加载更多、刷新或手动输入 ref；危险操作确认视图支持按钮与 `y/n/Esc`。
 - **单仓库提交弹窗与 AI 提交信息**（详情/Diff 视图按 `c`）：
   - 弹窗列出改动文件，默认全选；`↑/↓` 或 `j/k` 移动，`Space` 切换当前文件，`a` 全选/全不选，也可直接点击复选框；支持点击「全选 / 取消全选」。
-  - 提交信息输入框：`Enter` 换行，`Ctrl+S` 提交，`Esc` 取消；`Ctrl+G` 调用 ACP Agent（默认 `opencode acp`，可用 `RGM_ACP_COMMAND` 指定，`RGM_ACP_TIMEOUT` 设置超时秒数，默认 90）根据选中文件的 diff 与近期提交风格生成提交信息，生成中可再次 `Ctrl+G` 取消；Agent 的只读请求自动允许，写文件/执行命令/网络请求自动拒绝；失败时保留手写输入并显示错误。
+  - 提交信息输入框：`Enter` 换行，`Ctrl+S` 提交，`Esc` 取消；`Ctrl+G` 调用 ACP Agent（默认 `opencode acp`，可在设置中修改命令、超时与模型；环境变量 `RGM_ACP_COMMAND`、`RGM_ACP_TIMEOUT` 可覆盖）根据选中文件的 diff 与近期提交风格生成提交信息，生成中可再次 `Ctrl+G` 取消；Agent 的只读请求自动允许，写文件/执行命令/网络请求自动拒绝；失败时保留手写输入并显示错误。
   - 提交仅包含所选文件（`git add -A -- <选中文件>` + `git commit -- <选中文件>`），保留未选改动；成功后自动刷新状态并保留成功提示。
 - **文本选择与复制**：详情、Diff、帮助、结果视图及提交弹窗的 Diff 预览均支持鼠标拖选高亮、`Ctrl+C` 复制选区（无选区时详情视图为退出）、`Ctrl+A` 全选、`Esc` 优先清除选区；右键菜单提供复制选中文本、复制全部、全选、清除选择。
+- **设置弹窗**（`,` 或工具栏「设置 ,」）：居中弹窗，支持键盘与鼠标操作，修改立即保存到 `~/.config/repo-git-manager/config.json`（可用 `RGM_CONFIG` 指定路径）。可配置项：
+  - ACP 命令（默认 `opencode acp`）、ACP 超时秒数（5–600，默认 90）
+  - AI 模型：通过 ACP 握手（`initialize` + `session/new` 读取 `configOptions`）动态获取 Agent 可用模型列表，支持 `r` 刷新、`i` 手动输入；选定后生成提交信息时通过 `session/set_config_option` 传入 Agent
+  - 扫描并发数（1–32）、默认排序字段与方向、默认仅显示改动、是否自动获取远端
+  - 环境变量 `RGM_ACP_COMMAND`、`RGM_ACP_TIMEOUT`、`RGM_CONCURRENCY` 可覆盖对应配置。
+- **统一复选框**：仓库列表、目录行、变更文件列表与提交弹窗统一使用 `[✓]` 表示选中（部分选中使用 `[-]`），未选中为 `[ ]`。
 - **帮助与结果视图**：`?` 打开可滚动帮助浮层；批量执行结果展示成功/失败/跳过及输出，支持滚轮/滚动条与顶部工具栏翻页。
 
 ## 运行
@@ -68,8 +74,8 @@ rustup target add x86_64-unknown-linux-gnu
 推送 `v*` 格式的 tag 时，GitHub Actions 自动构建 Linux 静态二进制与 Windows 二进制并创建 Release（附 `repo-git-manager` 与 `repo-git-manager.exe`）：
 
 ```bash
-git tag v0.10.0
-git push origin v0.10.0
+git tag v0.11.0
+git push origin v0.11.0
 ```
 
 工作流文件：`.github/workflows/release.yml`（仅 tag 推送触发）。
@@ -86,7 +92,8 @@ repo-git-manager/
 │       ├── app.rs          # 应用状态、事件循环、输入与业务逻辑
 │       ├── render.rs       # 界面绘制
 │       ├── actions.rs      # 批量 Git 动作定义与命令构造
-│       ├── acp.rs          # ACP Agent 调用与提交信息生成
+│       ├── acp.rs          # ACP Agent 调用、模型列表获取与提交信息生成
+│       ├── config.rs       # 设置项持久化与环境变量覆盖
 │       ├── git.rs          # Git 命令封装、状态解析、远端/分支/提交读取
 │       ├── discover.rs     # 仓库扫描与嵌套发现
 │       ├── store.rs        # 仓库集合、过滤、排序、树形行构建
@@ -106,3 +113,4 @@ repo-git-manager/
 - Diff 单文件最多展示 3000 行，超出部分截断；未跟踪文件通过合成 Diff 展示。
 - 应用内切换扫描目录后会清空过滤、仅改动、仅看目录与选择状态。
 - 极窄终端下部分长文本会截断；工具栏按钮会自动收进 `更多 ▾`。
+- 设置弹窗中的模型列表依赖 ACP Agent 返回 `configOptions.model`；Agent 不支持时仍可使用默认模型或手动输入模型 ID。

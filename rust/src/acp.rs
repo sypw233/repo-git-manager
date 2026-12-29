@@ -111,6 +111,66 @@ pub fn build_prompt(
     s
 }
 
+#[derive(Clone, Debug)]
+pub struct AcpConfig {
+    pub command: String,
+    pub timeout_secs: u64,
+    pub model: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct AcpModelOption {
+    pub value: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct AcpModels {
+    pub current: String,
+    pub options: Vec<AcpModelOption>,
+}
+
+fn split_command(cmd_str: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = cmd_str.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                if c == '"' || c == '\'' {
+                    quote = Some(c);
+                } else if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else if c.is_whitespace() {
+                    if !cur.is_empty() {
+                        parts.push(std::mem::take(&mut cur));
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
 struct AcpClient {
     child: Child,
     stdin: std::process::ChildStdin,
@@ -134,9 +194,8 @@ fn method_not_supported(id: &Value, method: &str) -> Value {
 }
 
 impl AcpClient {
-    fn spawn(cwd: &Path, allowed_root: &Path, timeout_secs: u64) -> Result<Self, String> {
-        let cmd_str = std::env::var("RGM_ACP_COMMAND").unwrap_or_else(|_| "opencode acp".to_string());
-        let parts: Vec<String> = cmd_str.split_whitespace().map(|s| s.to_string()).collect();
+    fn spawn(cwd: &Path, allowed_root: &Path, timeout_secs: u64, cmd_str: &str) -> Result<Self, String> {
+        let parts = split_command(cmd_str);
         if parts.is_empty() {
             return Err("未配置 ACP 命令".to_string());
         }
@@ -435,18 +494,15 @@ pub fn generate_commit_message(
     repo_abs: &str,
     files: &[ChangedFile],
     cancel: Arc<AtomicBool>,
+    cfg: &AcpConfig,
 ) -> Result<String, String> {
     let subjects = git::recent_commit_subjects(repo_abs, 5);
     let diff = git::diff_for_commit(repo_abs, files);
     let prompt = build_prompt(repo_rel, repo_abs, files, &subjects, &diff);
-    let timeout_secs = std::env::var("RGM_ACP_TIMEOUT")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(90)
-        .clamp(5, 600);
+    let timeout_secs = cfg.timeout_secs.clamp(5, 600);
     let allowed_root = std::fs::canonicalize(repo_abs)
         .unwrap_or_else(|_| PathBuf::from(repo_abs));
-    let mut client = AcpClient::spawn(cwd, &allowed_root, timeout_secs)?;
+    let mut client = AcpClient::spawn(cwd, &allowed_root, timeout_secs, &cfg.command)?;
     let result = (|| -> Result<String, String> {
         // 1. initialize
         let init_id = client.next_id;
@@ -484,6 +540,26 @@ pub fn generate_commit_message(
             .ok_or("ACP session/new 未返回 sessionId")?
             .to_string();
         client.session_id = Some(session_id.clone());
+
+        // 2.5 应用配置的模型（session/set_config_option）
+        let model = cfg.model.trim();
+        if !model.is_empty() {
+            let set_id = client.next_id;
+            client.next_id += 1;
+            client.send(&json!({
+                "jsonrpc": "2.0",
+                "id": set_id,
+                "method": "session/set_config_option",
+                "params": {
+                    "sessionId": session_id,
+                    "configId": "model",
+                    "value": model
+                }
+            }))?;
+            client
+                .wait_response(set_id, &cancel)
+                .map_err(|e| format!("设置模型失败: {}", e))?;
+        }
 
         // 3. session/prompt
         let prompt_id = client.next_id;
@@ -541,6 +617,117 @@ pub fn generate_commit_message(
             }));
         }
     }
+    client.kill();
+    result
+}
+
+fn parse_models_result(res: &Value) -> AcpModels {
+    let mut models = AcpModels {
+        current: String::new(),
+        options: Vec::new(),
+    };
+    if let Some(opts) = res.get("configOptions").and_then(|v| v.as_array()) {
+        if let Some(model_cfg) = opts.iter().find(|o| {
+            o.get("id").and_then(|v| v.as_str()) == Some("model")
+                || o.get("category").and_then(|v| v.as_str()) == Some("model")
+        }) {
+            models.current = model_cfg
+                .get("currentValue")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(items) = model_cfg.get("options").and_then(|v| v.as_array()) {
+                for opt in items {
+                    let value = opt
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if value.is_empty() {
+                        continue;
+                    }
+                    let name = opt
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| value.clone());
+                    models.options.push(AcpModelOption { value, name });
+                }
+            }
+        }
+    }
+    if models.options.is_empty() {
+        if let Some(ms) = res.get("models") {
+            models.current = ms
+                .get("currentModelId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(items) = ms.get("availableModels").and_then(|v| v.as_array()) {
+                for opt in items {
+                    let value = opt
+                        .get("modelId")
+                        .or_else(|| opt.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if value.is_empty() {
+                        continue;
+                    }
+                    let name = opt
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| value.clone());
+                    models.options.push(AcpModelOption { value, name });
+                }
+            }
+        }
+    }
+    models
+}
+
+/// 连接 ACP 代理并读取可选的模型列表（通过 session/new 返回的 configOptions/models）。
+pub fn fetch_models(cwd: &Path, command: &str, timeout_secs: u64) -> Result<AcpModels, String> {
+    let timeout = timeout_secs.clamp(5, 30);
+    let allowed_root = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let cancel = AtomicBool::new(false);
+    let mut client = AcpClient::spawn(cwd, &allowed_root, timeout, command)?;
+    let result = (|| -> Result<AcpModels, String> {
+        let init_id = client.next_id;
+        client.next_id += 1;
+        client.send(&json!({
+            "jsonrpc": "2.0",
+            "id": init_id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": true, "writeTextFile": false },
+                    "terminal": false
+                }
+            }
+        }))?;
+        let _init = client.wait_response(init_id, &cancel)?;
+
+        let new_id = client.next_id;
+        client.next_id += 1;
+        client.send(&json!({
+            "jsonrpc": "2.0",
+            "id": new_id,
+            "method": "session/new",
+            "params": {
+                "cwd": cwd.to_string_lossy().to_string(),
+                "mcpServers": []
+            }
+        }))?;
+        let new_res = client.wait_response(new_id, &cancel)?;
+        Ok(parse_models_result(&new_res))
+    })();
     client.kill();
     result
 }

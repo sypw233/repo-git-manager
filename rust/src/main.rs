@@ -2,6 +2,7 @@ mod acp;
 mod actions;
 mod app;
 mod clipboard;
+mod config;
 mod diff;
 mod discover;
 mod git;
@@ -30,7 +31,7 @@ use ratatui::Terminal;
 use app::App;
 use discover::DiscoverOptions;
 
-const VERSION: &str = "0.10.0";
+const VERSION: &str = "0.11.0";
 
 fn expand_home(input: &str) -> String {
     if input == "~" {
@@ -212,12 +213,7 @@ fn run(root: String, opts: DiscoverOptions) -> io::Result<()> {
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let concurrency = env::var("RGM_CONCURRENCY")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(8);
-    let mut app = App::new(root, opts, concurrency);
+    let mut app = App::new(root, opts);
     let mut dirty = true;
 
     let result: io::Result<()> = (|| {

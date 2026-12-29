@@ -18,6 +18,7 @@ use crate::actions::{
 };
 use crate::acp;
 use crate::clipboard::copy_text;
+use crate::config::Config;
 use crate::diff::load_file_diff;
 use crate::discover::{spawn_load_repos, DiscoverOptions, LoadMessage};
 use crate::git::{commit_selected, load_remote_for, read_repo_status};
@@ -39,6 +40,7 @@ pub enum Mode {
     Confirm,
     Picker,
     Commit,
+    Settings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +75,9 @@ pub enum HitId {
     CommitSubmit,
     CommitCancel,
     CommitInput,
+    SettingsRow(usize),
+    SettingsRefreshModels,
+    SettingsClose,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +89,62 @@ pub enum ScrollArea {
     Batch,
     Picker,
     Menu,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingField {
+    AcpCommand,
+    AcpTimeout,
+    AcpModel,
+    Concurrency,
+    DefaultSort,
+    DefaultSortDesc,
+    DefaultDirtyOnly,
+    AutoRemote,
+}
+
+impl SettingField {
+    pub const ALL: [SettingField; 8] = [
+        SettingField::AcpCommand,
+        SettingField::AcpTimeout,
+        SettingField::AcpModel,
+        SettingField::Concurrency,
+        SettingField::DefaultSort,
+        SettingField::DefaultSortDesc,
+        SettingField::DefaultDirtyOnly,
+        SettingField::AutoRemote,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingField::AcpCommand => "ACP 命令",
+            SettingField::AcpTimeout => "ACP 超时（秒）",
+            SettingField::AcpModel => "AI 模型",
+            SettingField::Concurrency => "扫描并发数",
+            SettingField::DefaultSort => "默认排序",
+            SettingField::DefaultSortDesc => "默认排序方向",
+            SettingField::DefaultDirtyOnly => "启动仅看改动",
+            SettingField::AutoRemote => "自动获取远端",
+        }
+    }
+    pub fn is_text(self) -> bool {
+        matches!(
+            self,
+            SettingField::AcpCommand
+                | SettingField::AcpTimeout
+                | SettingField::AcpModel
+                | SettingField::Concurrency
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SettingsState {
+    pub selected: usize,
+    pub scroll: usize,
+    pub view_h: usize,
+    pub max_scroll: usize,
+    pub box_rect: Rect,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +169,9 @@ pub enum InputPurpose {
         targets: Vec<RepoInfo>,
         skip_unavailable: bool,
         return_mode: Mode,
+    },
+    SettingText {
+        field: SettingField,
     },
 }
 
@@ -289,6 +353,7 @@ pub struct MenuState {
 pub enum PickerKind {
     Branch,
     Commit,
+    Model,
 }
 
 #[derive(Debug, Clone)]
@@ -390,6 +455,7 @@ pub enum AppEvent {
     DiffLoaded { seq: u64, result: FileDiff },
     CommitDone { repo_abs: String, result: Result<String, String> },
     CommitAi { seq: u64, result: Result<String, String> },
+    Models { seq: u64, result: Result<acp::AcpModels, String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -425,6 +491,8 @@ pub struct App {
     pub root: String,
     pub opts: DiscoverOptions,
     pub concurrency: usize,
+    pub config: Config,
+    pub settings: SettingsState,
     pub mode: Mode,
     pub rows: Vec<ListRow>,
     pub cursor: usize,
@@ -594,13 +662,23 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
             ],
         ),
         (
+            "设置",
+            vec![
+                (", 或工具栏 [设置]", "打开设置弹窗：AI 模型、ACP 命令、ACP 超时、并发数、默认排序字段/方向、启动仅看改动、自动获取远端"),
+                ("AI 模型", "设置中选中「AI 模型」按 Enter 或点击行，通过 ACP 获取 Agent 模型列表后选择；r 刷新，i 手动输入模型 ID"),
+                ("ACP 命令 / 超时 / 并发", "Enter 编辑后保存；模型和 ACP 配置在下一次 AI 生成提交信息时生效，默认排序/仅改动立即应用"),
+                ("配置文件", "保存至 ~/.config/repo-git-manager/config.json（RGM_CONFIG 可覆盖路径）；RGM_ACP_COMMAND / RGM_ACP_TIMEOUT / RGM_CONCURRENCY 环境变量优先"),
+                ("设置弹窗操作", "↑↓ 选择 · Enter 编辑/切换 · Space 切换开关 · r 刷新模型列表 · Esc 关闭；支持鼠标点击、滚轮和按钮"),
+            ],
+        ),
+        (
             "批量操作与刷新",
             vec![
                 ("Enter", "打开批量操作菜单"),
                 ("右键菜单 / 批量操作", "支持 Fetch/Pull/Push/Status/Log/Add/Unstage/Commit/Stash/Discard/Clean/Checkout/Branch/Reset…"),
                 ("详情勾选文件 / c", "在详情或 Diff 中勾选要提交的文件（默认全选），按 c 打开提交弹窗"),
                 ("提交弹窗", "↑↓ 选择文件，Space 勾选，a 全选，Enter 进入提交信息，Ctrl+S 提交，Ctrl+G 调用 ACP AI 生成提交信息，Esc 取消"),
-                ("AI 生成提交信息", "默认命令 opencode acp，可用环境变量 RGM_ACP_COMMAND 覆盖；只读权限自动允许，写/执行权限自动拒绝；生成中再按 Ctrl+G 取消"),
+                ("AI 生成提交信息", "默认命令 opencode acp，可在设置中配置命令/模型/超时；只读权限自动允许，写/执行权限自动拒绝；生成中再按 Ctrl+G 取消"),
                 ("切换分支 / 重置提交", "c / r 弹出选择器（本地分支或最近 10 条提交，可 [加载更多]/[刷新]/[手动输入]）"),
                 ("右键菜单操作", "目录行作用于目录下全部仓库；多选时右键已勾选行作用于全部已勾选仓库"),
                 ("f", "重新扫描全部仓库"),
@@ -614,14 +692,26 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
 }
 
 impl App {
-    pub fn new(root: String, opts: DiscoverOptions, concurrency: usize) -> Self {
+    pub fn new(root: String, opts: DiscoverOptions) -> Self {
         let (tx, rx) = mpsc::channel();
-        let store = RepoStore::new(root.clone(), opts.clone());
+        let config = Config::load();
+        let concurrency = config.effective_concurrency();
+        let mut store = RepoStore::new(root.clone(), opts.clone());
+        store.set_sort(config.default_sort, Some(config.default_sort_desc));
+        store.dirty_only = config.default_dirty_only;
         let mut app = App {
             store,
             root,
             opts,
             concurrency,
+            config,
+            settings: SettingsState {
+                selected: 0,
+                scroll: 0,
+                view_h: 8,
+                max_scroll: 0,
+                box_rect: Rect::default(),
+            },
             mode: Mode::List,
             rows: Vec::new(),
             cursor: 0,
@@ -999,6 +1089,7 @@ impl App {
             ),
             ("diff".to_string(), "Diff d".to_string(), false, false),
             ("batch".to_string(), "批量 Enter".to_string(), false, false),
+            ("settings".to_string(), "设置 ,".to_string(), false, false),
             ("help".to_string(), "帮助 ?".to_string(), false, false),
         ];
         list.retain(|_| true);
@@ -1026,11 +1117,257 @@ impl App {
             "fold_all" => self.toggle_collapse_all(),
             "diff" => self.enter_diff(None),
             "batch" => self.open_batch_menu(),
+            "settings" => self.open_settings(),
             "help" => self.open_help(),
             "quit" => self.quit = true,
             "sort_dir" => self.toggle_sort_dir(),
             _ => {}
         }
+    }
+
+    // ---------- 设置 ----------
+
+    pub fn open_settings(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.mode = Mode::Settings;
+        self.input = None;
+        self.menu = None;
+        self.picker = None;
+        self.hover = None;
+        self.toast = None;
+        self.settings.selected = 0;
+        self.settings.scroll = 0;
+        self.clear_detail_selection();
+    }
+
+    fn close_settings(&mut self) {
+        self.mode = Mode::List;
+        self.hover = None;
+        self.maybe_load_cursor_remote();
+    }
+
+    pub fn setting_value(&self, field: SettingField) -> String {
+        match field {
+            SettingField::AcpCommand => self.config.acp_command.clone(),
+            SettingField::AcpTimeout => self.config.acp_timeout.to_string(),
+            SettingField::AcpModel => {
+                if self.config.acp_model.trim().is_empty() {
+                    "Agent 默认".to_string()
+                } else {
+                    self.config.acp_model.clone()
+                }
+            }
+            SettingField::Concurrency => self.config.concurrency.to_string(),
+            SettingField::DefaultSort => self.config.default_sort.label().to_string(),
+            SettingField::DefaultSortDesc => {
+                if self.config.default_sort_desc {
+                    "降序 ↓".to_string()
+                } else {
+                    "升序 ↑".to_string()
+                }
+            }
+            SettingField::DefaultDirtyOnly => {
+                if self.config.default_dirty_only { "开".to_string() } else { "关".to_string() }
+            }
+            SettingField::AutoRemote => {
+                if self.config.auto_remote { "开".to_string() } else { "关".to_string() }
+            }
+        }
+    }
+
+    pub fn setting_hint(&self, field: SettingField) -> String {
+        let env_override = match field {
+            SettingField::AcpCommand => std::env::var("RGM_ACP_COMMAND").ok().filter(|s| !s.trim().is_empty()).map(|_| "RGM_ACP_COMMAND"),
+            SettingField::AcpTimeout => std::env::var("RGM_ACP_TIMEOUT").ok().filter(|s| !s.trim().is_empty()).map(|_| "RGM_ACP_TIMEOUT"),
+            SettingField::Concurrency => std::env::var("RGM_CONCURRENCY").ok().filter(|s| !s.trim().is_empty()).map(|_| "RGM_CONCURRENCY"),
+            _ => None,
+        };
+        let base = match field {
+            SettingField::AcpModel => "Enter 获取并选择模型",
+            SettingField::DefaultSort => "Enter 切换字段",
+            SettingField::DefaultSortDesc => "Enter 切换方向",
+            SettingField::DefaultDirtyOnly | SettingField::AutoRemote => "Enter 切换开关",
+            _ => "Enter 编辑",
+        };
+        match env_override {
+            Some(var) => format!("{} · 环境变量 {} 覆盖", base, var),
+            None => base.to_string(),
+        }
+    }
+
+    fn open_setting_input(&mut self, field: SettingField) {
+        let value = match field {
+            SettingField::AcpCommand => self.config.acp_command.clone(),
+            SettingField::AcpTimeout => self.config.acp_timeout.to_string(),
+            SettingField::AcpModel => self.config.acp_model.clone(),
+            SettingField::Concurrency => self.config.concurrency.to_string(),
+            _ => String::new(),
+        };
+        let placeholder = match field {
+            SettingField::AcpCommand => "如 opencode acp 或 my-agent --acp",
+            SettingField::AcpTimeout => "5 - 600，默认 90",
+            SettingField::AcpModel => "留空使用 Agent 默认，或输入模型 ID",
+            SettingField::Concurrency => "1 - 32，默认 8",
+            _ => "",
+        };
+        self.input = Some(InputState {
+            purpose: InputPurpose::SettingText { field },
+            label: field.label().to_string(),
+            placeholder: placeholder.to_string(),
+            value: value.clone(),
+            cursor: value.chars().count(),
+            error: None,
+            validate: None,
+        });
+        self.toast = None;
+        self.hover = None;
+    }
+
+    fn persist_config(&mut self, msg: &str) {
+        match self.config.save() {
+            Ok(()) => self.show_toast(msg, theme::GREEN),
+            Err(e) => self.show_toast(&format!("保存设置失败：{}", e), theme::RED),
+        }
+    }
+
+    fn activate_setting_row(&mut self) {
+        let Some(&field) = SettingField::ALL.get(self.settings.selected) else {
+            return;
+        };
+        match field {
+            SettingField::AcpModel => self.open_model_picker(),
+            SettingField::DefaultSort => {
+                let idx = SortField::ALL
+                    .iter()
+                    .position(|f| *f == self.config.default_sort)
+                    .unwrap_or(0);
+                let next = SortField::ALL[(idx + 1) % SortField::ALL.len()];
+                self.config.default_sort = next;
+                self.store.set_sort(next, Some(self.config.default_sort_desc));
+                self.rebuild_rows();
+                self.persist_config(&format!("默认排序：{}", next.label()));
+            }
+            SettingField::DefaultSortDesc => {
+                self.config.default_sort_desc = !self.config.default_sort_desc;
+                self.store.set_sort(self.store.sort.field, Some(self.config.default_sort_desc));
+                self.rebuild_rows();
+                let msg = format!(
+                    "默认排序方向：{}",
+                    if self.config.default_sort_desc { "降序 ↓" } else { "升序 ↑" }
+                );
+                self.persist_config(&msg);
+            }
+            SettingField::DefaultDirtyOnly => {
+                self.config.default_dirty_only = !self.config.default_dirty_only;
+                self.store.dirty_only = self.config.default_dirty_only;
+                self.rebuild_rows();
+                let msg = format!(
+                    "启动仅看改动：{}",
+                    if self.config.default_dirty_only { "开" } else { "关" }
+                );
+                self.persist_config(&msg);
+            }
+            SettingField::AutoRemote => {
+                self.config.auto_remote = !self.config.auto_remote;
+                let msg = format!(
+                    "自动获取远端：{}",
+                    if self.config.auto_remote { "开" } else { "关" }
+                );
+                self.persist_config(&msg);
+            }
+            _ => self.open_setting_input(field),
+        }
+    }
+
+    fn settings_move(&mut self, delta: isize) {
+        let len = SettingField::ALL.len() as isize;
+        let next = (self.settings.selected as isize + delta).clamp(0, len - 1) as usize;
+        self.settings.selected = next;
+        self.ensure_settings_visible();
+    }
+
+    fn settings_edge(&mut self, last: bool) {
+        self.settings.selected = if last {
+            SettingField::ALL.len().saturating_sub(1)
+        } else {
+            0
+        };
+        self.ensure_settings_visible();
+    }
+
+    fn ensure_settings_visible(&mut self) {
+        let h = self.settings.view_h.max(1);
+        if self.settings.selected < self.settings.scroll {
+            self.settings.scroll = self.settings.selected;
+        } else if self.settings.selected >= self.settings.scroll + h {
+            self.settings.scroll = self.settings.selected + 1 - h;
+        }
+        let max_scroll = SettingField::ALL.len().saturating_sub(h);
+        if self.settings.scroll > max_scroll {
+            self.settings.scroll = max_scroll;
+        }
+        self.settings.max_scroll = max_scroll;
+    }
+
+    fn handle_settings_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.close_settings(),
+            KeyCode::Up | KeyCode::Char('k') => self.settings_move(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.settings_move(1),
+            KeyCode::PageUp => self.settings_move(-5),
+            KeyCode::PageDown => self.settings_move(5),
+            KeyCode::Home | KeyCode::Char('g') => self.settings_edge(false),
+            KeyCode::End | KeyCode::Char('G') => self.settings_edge(true),
+            KeyCode::Enter | KeyCode::Char('\n') | KeyCode::Char(' ') => {
+                self.activate_setting_row();
+            }
+            KeyCode::Char('r') => self.open_model_picker(),
+            _ => {}
+        }
+    }
+
+    fn open_model_picker(&mut self) {
+        self.picker_seq += 1;
+        let seq = self.picker_seq;
+        self.picker = Some(PickerState {
+            kind: PickerKind::Model,
+            title: "选择 AI 模型".to_string(),
+            summary: "正在连接 Agent 获取模型列表…".to_string(),
+            items: Vec::new(),
+            selected: 0,
+            scroll: 0,
+            loading: true,
+            loading_more: false,
+            error: None,
+            empty_text: "正在连接 Agent…".to_string(),
+            has_more: false,
+            action: ActionId::Status,
+            targets: Vec::new(),
+            primary_path: self.root.clone(),
+            origin_batch: false,
+            skip_unavailable: false,
+            seq,
+            buttons: vec![
+                PickerButton { id: "refresh".into(), label: "刷新 r".into(), danger: false },
+                PickerButton { id: "manual".into(), label: "手动输入 i".into(), danger: false },
+                PickerButton { id: "cancel".into(), label: "取消 Esc".into(), danger: true },
+            ],
+            box_rect: Rect::default(),
+            list_height: 10,
+            scroll_max: 0,
+        });
+        self.mode = Mode::Settings;
+        self.hover = None;
+        let tx = self.tx.clone();
+        let command = self.config.effective_acp_command();
+        let timeout = self.config.effective_acp_timeout();
+        let cwd = PathBuf::from(&self.root);
+        std::thread::spawn(move || {
+            let result = acp::fetch_models(&cwd, &command, timeout);
+            let _ = tx.send(AppEvent::Models { seq, result });
+        });
     }
 
     fn open_filter_input(&mut self) {
@@ -1207,6 +1544,48 @@ impl App {
                     }
                 }
             }
+            InputPurpose::SettingText { field } => {
+                let field = *field;
+                let raw = input.value.trim().to_string();
+                match field {
+                    SettingField::AcpCommand => {
+                        if raw.is_empty() {
+                            self.set_input_error("ACP 命令不能为空（Esc 取消）");
+                            return;
+                        }
+                        self.config.acp_command = raw;
+                    }
+                    SettingField::AcpTimeout => {
+                        let Ok(n) = raw.parse::<u64>() else {
+                            self.set_input_error("请输入 5 - 600 之间的整数（Esc 取消）");
+                            return;
+                        };
+                        if !(5..=600).contains(&n) {
+                            self.set_input_error("超时范围应为 5 - 600 秒（Esc 取消）");
+                            return;
+                        }
+                        self.config.acp_timeout = n;
+                    }
+                    SettingField::AcpModel => {
+                        self.config.acp_model = raw;
+                    }
+                    SettingField::Concurrency => {
+                        let Ok(n) = raw.parse::<usize>() else {
+                            self.set_input_error("请输入 1 - 32 之间的整数（Esc 取消）");
+                            return;
+                        };
+                        if !(1..=32).contains(&n) {
+                            self.set_input_error("并发数范围应为 1 - 32（Esc 取消）");
+                            return;
+                        }
+                        self.config.concurrency = n;
+                        self.concurrency = self.config.effective_concurrency();
+                    }
+                    _ => {}
+                }
+                self.input = None;
+                self.persist_config("设置已保存");
+            }
         }
     }
 
@@ -1230,6 +1609,9 @@ impl App {
             }
             InputPurpose::Prompt { return_mode, .. } => {
                 self.mode = return_mode;
+                self.show_toast("已取消", theme::MUTED);
+            }
+            InputPurpose::SettingText { .. } => {
                 self.show_toast("已取消", theme::MUTED);
             }
         }
@@ -2576,6 +2958,10 @@ impl App {
     // ---------- Picker ----------
 
     fn open_picker(&mut self, kind: PickerKind, action: ActionId, targets: Vec<RepoInfo>, skip_unavailable: bool) {
+        if kind == PickerKind::Model {
+            self.open_model_picker();
+            return;
+        }
         let Some(primary) = targets.first().cloned() else { return };
         let origin_batch = self.mode == Mode::Batch;
         self.picker_seq += 1;
@@ -2583,6 +2969,7 @@ impl App {
         let title = match kind {
             PickerKind::Branch => "切换分支",
             PickerKind::Commit => "重置到提交",
+            PickerKind::Model => "选择 AI 模型",
         };
         let summary = match kind {
             PickerKind::Branch => format!(
@@ -2595,6 +2982,7 @@ impl App {
                 picker_target_summary(&targets),
                 primary.path
             ),
+            PickerKind::Model => String::new(),
         };
         let buttons = match kind {
             PickerKind::Branch => vec![
@@ -2608,6 +2996,7 @@ impl App {
                 PickerButton { id: "manual".into(), label: "手动输入 i".into(), danger: false },
                 PickerButton { id: "cancel".into(), label: "取消 Esc".into(), danger: true },
             ],
+            PickerKind::Model => Vec::new(),
         };
         self.picker = Some(PickerState {
             kind,
@@ -2622,6 +3011,7 @@ impl App {
             empty_text: match kind {
                 PickerKind::Branch => "没有本地分支（按 i 手动输入）".to_string(),
                 PickerKind::Commit => "没有提交（按 i 手动输入 ref）".to_string(),
+                PickerKind::Model => String::new(),
             },
             has_more: false,
             action,
@@ -2661,6 +3051,7 @@ impl App {
                     });
                 });
             }
+            PickerKind::Model => {}
         }
     }
 
@@ -2729,14 +3120,26 @@ impl App {
                 self.mode = Mode::List;
                 self.open_confirm(action, value, targets, skip);
             }
+            PickerKind::Model => {
+                self.config.acp_model = value;
+                self.picker = None;
+                self.mode = Mode::Settings;
+                self.persist_config("AI 模型已保存");
+            }
         }
     }
 
     fn picker_cancel(&mut self) {
         let Some(p) = self.picker.take() else { return };
+        if p.kind == PickerKind::Model {
+            self.mode = Mode::Settings;
+            self.show_toast("已取消", theme::MUTED);
+            return;
+        }
         let title = match p.kind {
             PickerKind::Branch => "已取消切换分支",
             PickerKind::Commit => "已取消重置",
+            PickerKind::Model => "已取消",
         };
         self.mode = if p.origin_batch { Mode::Batch } else { Mode::List };
         self.show_toast(title, theme::MUTED);
@@ -2745,6 +3148,10 @@ impl App {
     fn picker_refresh(&mut self) {
         let Some(p) = self.picker.as_ref() else { return };
         let kind = p.kind;
+        if kind == PickerKind::Model {
+            self.open_model_picker();
+            return;
+        }
         let action = p.action;
         let targets = p.targets.clone();
         let skip = p.skip_unavailable;
@@ -2759,6 +3166,11 @@ impl App {
 
     fn picker_manual_input(&mut self) {
         let Some(p) = self.picker.take() else { return };
+        if p.kind == PickerKind::Model {
+            self.mode = Mode::Settings;
+            self.open_setting_input(SettingField::AcpModel);
+            return;
+        }
         let return_mode = if p.origin_batch { Mode::Batch } else { Mode::List };
         self.mode = return_mode;
         self.open_prompt(p.action, p.targets, p.skip_unavailable, return_mode);
@@ -3201,6 +3613,71 @@ impl App {
                     }
                 }
             }
+            AppEvent::Models { seq, result } => {
+                let saved = self.config.acp_model.clone();
+                let Some(p) = self.picker.as_mut() else { return };
+                if p.seq != seq || p.kind != PickerKind::Model {
+                    return;
+                }
+                p.loading = false;
+                match result {
+                    Ok(models) => {
+                        let count = models.options.len();
+                        let mut items = Vec::new();
+                        items.push(PickerItem {
+                            label: "使用 Agent 默认模型".to_string(),
+                            hint: if saved.is_empty() { "当前".to_string() } else { String::new() },
+                            active: saved.is_empty(),
+                            disabled: false,
+                            reason: String::new(),
+                            value: String::new(),
+                        });
+                        let mut found_saved = saved.is_empty();
+                        for opt in models.options {
+                            let active = opt.value == saved;
+                            if active {
+                                found_saved = true;
+                            }
+                            items.push(PickerItem {
+                                label: opt.name.clone(),
+                                hint: opt.value.clone(),
+                                active,
+                                disabled: false,
+                                reason: String::new(),
+                                value: opt.value,
+                            });
+                        }
+                        if !found_saved {
+                            items.insert(
+                                1,
+                                PickerItem {
+                                    label: format!("{}（当前配置）", saved),
+                                    hint: "未在 Agent 列表中找到".to_string(),
+                                    active: true,
+                                    disabled: false,
+                                    reason: String::new(),
+                                    value: saved.clone(),
+                                },
+                            );
+                        }
+                        p.selected = items.iter().position(|it| it.active).unwrap_or(0);
+                        p.items = items;
+                        p.error = None;
+                        p.summary = format!(
+                            "Agent 返回 {} 个模型 · 当前：{}",
+                            count,
+                            if saved.is_empty() { "Agent 默认" } else { saved.as_str() }
+                        );
+                        p.scroll = 0;
+                    }
+                    Err(e) => {
+                        p.items.clear();
+                        p.error = Some(e.clone());
+                        p.summary = format!("连接 Agent 获取模型失败：{}", e);
+                        p.empty_text = format!("连接失败：{}（按 i 手动输入，r 重试）", e);
+                    }
+                }
+            }
             AppEvent::DiffLoaded { seq, result } => {
                 let Some(diff) = self.diff.as_mut() else { return };
                 if diff.seq != seq || self.mode != Mode::Diff {
@@ -3273,7 +3750,7 @@ impl App {
     }
 
     pub fn maybe_load_cursor_remote(&mut self) {
-        if self.mode != Mode::List {
+        if self.mode != Mode::List || !self.config.auto_remote {
             return;
         }
         let Some(ListRow::Repo { repo, .. }) = self.current_row() else {
@@ -3364,6 +3841,7 @@ impl App {
             Mode::Result => self.handle_result_key(key),
             Mode::Confirm => self.handle_confirm_key(key),
             Mode::Commit => self.handle_commit_key(key),
+            Mode::Settings => self.handle_settings_key(key),
             Mode::Picker => {}
         }
     }
@@ -3534,6 +4012,7 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.open_help(),
+            KeyCode::Char(',') => self.open_settings(),
             KeyCode::Char('/') => self.open_filter_input(),
             KeyCode::Char('D') => self.toggle_dirty_only(),
             KeyCode::Char('s') => self.cycle_sort(),
@@ -3895,6 +4374,9 @@ impl App {
             Some(HitId::ResultBtn(k)) => Some(HitId::ResultBtn(k)),
             Some(HitId::HelpBtn(k)) => Some(HitId::HelpBtn(k)),
             Some(HitId::PickerBtn(k)) => Some(HitId::PickerBtn(k.clone())),
+            Some(HitId::SettingsRow(i)) => Some(HitId::SettingsRow(*i)),
+            Some(HitId::SettingsRefreshModels) => Some(HitId::SettingsRefreshModels),
+            Some(HitId::SettingsClose) => Some(HitId::SettingsClose),
             Some(HitId::InputConfirm) => Some(HitId::InputConfirm),
             Some(HitId::InputCancel) => Some(HitId::InputCancel),
             Some(HitId::BatchBack) => Some(HitId::BatchBack),
@@ -4040,6 +4522,25 @@ impl App {
             return;
         }
         if self.busy {
+            return;
+        }
+        if self.mode == Mode::Settings {
+            let hit = self.hit_at(x, y);
+            let in_box = rect_contains(self.settings.box_rect, x, y);
+            match hit {
+                Some(HitId::SettingsRow(idx)) => {
+                    self.settings.selected = idx;
+                    self.ensure_settings_visible();
+                    self.activate_setting_row();
+                }
+                Some(HitId::SettingsRefreshModels) => self.open_model_picker(),
+                Some(HitId::SettingsClose) => self.close_settings(),
+                _ => {
+                    if !in_box {
+                        self.close_settings();
+                    }
+                }
+            }
             return;
         }
         // Diff/Result/Help 文本选择
@@ -4192,6 +4693,9 @@ impl App {
         if self.mode == Mode::Commit {
             return;
         }
+        if self.mode == Mode::Settings && self.menu.is_none() && self.picker.is_none() && self.input.is_none() {
+            return;
+        }
         if self.menu.is_some() {
             let in_box = self
                 .menu
@@ -4342,6 +4846,20 @@ impl App {
                 }
                 self.ensure_batch_visible(total);
             }
+            Mode::Settings => {
+                let len = SettingField::ALL.len() as isize;
+                let h = self.settings.view_h.max(1) as isize;
+                let max = (len - h).max(0);
+                let next = (self.settings.scroll as isize + delta).clamp(0, max) as usize;
+                self.settings.scroll = next;
+                if self.settings.selected < next {
+                    self.settings.selected = next;
+                }
+                let bottom = next + self.settings.view_h.max(1) - 1;
+                if self.settings.selected > bottom {
+                    self.settings.selected = bottom;
+                }
+            }
             _ => {}
         }
     }
@@ -4392,6 +4910,19 @@ impl App {
                 if let Some(m) = self.menu.as_mut() {
                     let max_scroll = m.entries.len().saturating_sub(m.visible_rows.max(1));
                     m.scroll = (ratio * max_scroll as f32).round() as usize;
+                }
+            }
+            ScrollArea::Settings => {
+                let len = SettingField::ALL.len();
+                let h = self.settings.view_h.max(1);
+                let max = len.saturating_sub(h);
+                self.settings.scroll = (ratio * max as f32).round() as usize;
+                if self.settings.selected < self.settings.scroll {
+                    self.settings.selected = self.settings.scroll;
+                }
+                let bottom = self.settings.scroll + h - 1;
+                if self.settings.selected > bottom {
+                    self.settings.selected = bottom.min(len.saturating_sub(1));
                 }
             }
         }
@@ -4654,8 +5185,13 @@ impl App {
         modal.error = None;
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let tx = self.tx.clone();
+        let cfg = acp::AcpConfig {
+            command: self.config.effective_acp_command(),
+            timeout_secs: self.config.effective_acp_timeout(),
+            model: self.config.acp_model.clone(),
+        };
         std::thread::spawn(move || {
-            let result = acp::generate_commit_message(&cwd, &repo_path, &repo_abs, &selected, cancel);
+            let result = acp::generate_commit_message(&cwd, &repo_path, &repo_abs, &selected, cancel, &cfg);
             let _ = tx.send(AppEvent::CommitAi { seq, result });
         });
     }
