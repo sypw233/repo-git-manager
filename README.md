@@ -22,6 +22,17 @@ rustup target add x86_64-unknown-linux-gnu
 # Windows 交叉编译需安装 x86_64-w64-mingw32-gcc（不在 PATH 时可设 MINGW_PREFIX=/path/to/mingw/bin），脚本会自动检测并生成 ../dist/repo-git-manager.exe
 ```
 
+## GitHub Release 自动发布
+
+推送 `v*` 格式的 tag 时，GitHub Actions 会自动构建 Linux 静态二进制和 Windows 二进制，并创建对应 GitHub Release（附 `repo-git-manager` 与 `repo-git-manager.exe` 两个下载文件）：
+
+```bash
+git tag v0.9.0
+git push origin v0.9.0
+```
+
+工作流文件：`.github/workflows/release.yml`（仅在 tag 推送时触发，普通分支提交不会触发）。
+
 兼容性说明：
 
 - Linux 静态二进制支持任意 x86_64 Linux（内核 3.2+），不依赖系统 glibc 版本；需要系统可执行 `git`。
