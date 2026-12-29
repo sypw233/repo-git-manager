@@ -24,3 +24,4 @@ pub const HOVER_BUTTON_BG: Color = Color::Rgb(0x2b, 0x4a, 0x6b);
 pub const HOVER_ACCENT_BG: Color = Color::Rgb(0x7d, 0xd3, 0xfc);
 pub const HOVER_DANGER_BG: Color = Color::Rgb(0xdc, 0x26, 0x26);
 pub const ACTIVE_TEXT: Color = Color::Rgb(0x04, 0x10, 0x1f);
+pub const TEXT_SELECTED_BG: Color = Color::Rgb(0x1d, 0x4e, 0xd8);

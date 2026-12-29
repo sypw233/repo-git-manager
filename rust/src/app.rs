@@ -24,6 +24,7 @@ use crate::theme;
 use crate::types::{
     ActionId, BatchResult, ChangedFile, FileDiff, ListRow, RepoInfo, SortField,
 };
+use unicode_width::UnicodeWidthChar;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -140,6 +141,10 @@ pub enum MenuAction {
     FileOpenDiff,
     FileAction(ActionId),
     FileCopy { abs: bool },
+    DetailCopySelection,
+    DetailCopyAll,
+    DetailSelectAll,
+    DetailClearSelection,
 }
 
 #[derive(Debug, Clone)]
@@ -360,6 +365,14 @@ pub enum AppEvent {
     DiffLoaded { seq: u64, result: FileDiff },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetailSelection {
+    pub anchor_line: usize,
+    pub anchor_col: usize,
+    pub focus_line: usize,
+    pub focus_col: usize,
+}
+
 pub struct App {
     pub store: RepoStore,
     pub root: String,
@@ -377,6 +390,12 @@ pub struct App {
     pub diff_max_scroll: usize,
     pub detail_files: Vec<ChangedFile>,
     pub detail_repo_abs: Option<String>,
+    pub detail_view: Option<Rect>,
+    pub detail_lines: Vec<String>,
+    pub detail_sel: Option<DetailSelection>,
+    pub detail_dragging: bool,
+    pub detail_drag_moved: bool,
+    pub detail_pending_click: Option<HitId>,
     pub help_scroll: usize,
     pub help_view_h: usize,
     pub help_max_scroll: usize,
@@ -454,6 +473,8 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
                 ("D 或工具栏 [仅改动]", "切换仅显示有改动/错误的仓库（过滤、仅看目录时自动展开）"),
                 ("工具栏折叠切换按钮", "一键全折叠 / 全展开；z 折叠当前目录，键盘 Z / X 仍可用"),
                 ("输入框按钮", "输入框右侧 [确认 Enter] [取消/清除 Esc] 可点击提交或取消"),
+                ("详情文本选择", "在详情面板按住鼠标左键拖动选择文本，选区高亮显示；Esc 清除选区"),
+                ("复制详情文本", "Ctrl+C 复制选中文本；右键详情文本可复制选中/全部详情、全选或清除选择"),
             ],
         ),
         (
@@ -548,6 +569,12 @@ impl App {
             diff_max_scroll: 0,
             detail_files: Vec::new(),
             detail_repo_abs: None,
+            detail_view: None,
+            detail_lines: Vec::new(),
+            detail_sel: None,
+            detail_dragging: false,
+            detail_drag_moved: false,
+            detail_pending_click: None,
             help_scroll: 0,
             help_view_h: 10,
             help_max_scroll: 0,
@@ -608,6 +635,7 @@ impl App {
             self.cursor = 0;
             self.cursor_key = None;
             self.list_scroll = 0;
+            self.clear_detail_selection();
             self.rebuild_rows();
         }
         self.scanning = true;
@@ -660,6 +688,7 @@ impl App {
             self.cursor = 0;
             self.cursor_key = None;
             self.list_scroll = 0;
+            self.clear_detail_selection();
             return;
         }
         let mut new_cursor = None;
@@ -676,7 +705,11 @@ impl App {
             }
         }
         self.cursor = new_cursor.unwrap_or_else(|| self.cursor.min(self.rows.len() - 1));
-        self.cursor_key = self.rows.get(self.cursor).map(|r| r.key().to_string());
+        let next_key = self.rows.get(self.cursor).map(|r| r.key().to_string());
+        if next_key != self.cursor_key {
+            self.clear_detail_selection();
+        }
+        self.cursor_key = next_key;
         self.ensure_cursor_visible();
     }
 
@@ -697,8 +730,13 @@ impl App {
         if self.rows.is_empty() {
             return;
         }
-        self.cursor = idx.min(self.rows.len() - 1);
-        self.cursor_key = self.rows.get(self.cursor).map(|r| r.key().to_string());
+        let next = idx.min(self.rows.len() - 1);
+        let next_key = self.rows.get(next).map(|r| r.key().to_string());
+        if next != self.cursor || next_key != self.cursor_key {
+            self.clear_detail_selection();
+        }
+        self.cursor = next;
+        self.cursor_key = next_key;
         self.ensure_cursor_visible();
     }
 
@@ -983,6 +1021,7 @@ impl App {
         self.detail_files.clear();
         self.detail_repo_abs = None;
         self.detail_repo_loaded_for = None;
+        self.clear_detail_selection();
         self.hover = None;
         self.toast = None;
         self.scroll_drag = None;
@@ -1476,6 +1515,17 @@ impl App {
                     self.copy_with_toast(&text, if abs { "绝对路径" } else { "相对路径" });
                 }
             }
+            MenuAction::DetailCopySelection => {
+                if !self.copy_detail_selection() {
+                    self.show_toast("没有可复制的选中文本", theme::MUTED);
+                }
+            }
+            MenuAction::DetailCopyAll => self.copy_detail_all(),
+            MenuAction::DetailSelectAll => self.select_all_detail(),
+            MenuAction::DetailClearSelection => {
+                self.clear_detail_selection();
+                self.show_toast("已清除文本选区", theme::MUTED);
+            }
         }
     }
 
@@ -1486,6 +1536,261 @@ impl App {
                 self.show_toast(&msg, theme::GREEN);
             }
             Err(e) => self.show_toast(&format!("复制失败：{}", e), theme::RED),
+        }
+    }
+
+    // ---------- 详情文本选择与复制 ----------
+
+    pub fn clear_detail_selection(&mut self) {
+        self.detail_sel = None;
+        self.detail_dragging = false;
+        self.detail_drag_moved = false;
+        self.detail_pending_click = None;
+    }
+
+    pub fn detail_selection_range(&self) -> Option<(usize, usize, usize, usize)> {
+        let sel = self.detail_sel?;
+        let mut a = (sel.anchor_line, sel.anchor_col);
+        let mut b = (sel.focus_line, sel.focus_col);
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        if a == b {
+            return None;
+        }
+        Some((a.0, a.1, b.0, b.1))
+    }
+
+    pub fn detail_selected_cols(&self, line_idx: usize, width: usize) -> Option<(usize, usize)> {
+        let (sl, sc, el, ec) = self.detail_selection_range()?;
+        if line_idx < sl || line_idx > el || width == 0 {
+            return None;
+        }
+        let start = if line_idx == sl { sc } else { 0 };
+        let end = if line_idx == el { ec + 1 } else { width };
+        let start = start.min(width);
+        let end = end.min(width);
+        if start < end {
+            Some((start, end))
+        } else {
+            None
+        }
+    }
+
+    pub fn detail_selected_text(&self) -> Option<String> {
+        let (sl, sc, el, ec) = self.detail_selection_range()?;
+        if self.detail_lines.is_empty() {
+            return None;
+        }
+        let last = el.min(self.detail_lines.len() - 1);
+        if sl > last {
+            return None;
+        }
+        let mut out: Vec<String> = Vec::new();
+        for i in sl..=last {
+            let line = &self.detail_lines[i];
+            let start = if i == sl { sc } else { 0 };
+            let end = if i == el { ec + 1 } else { usize::MAX };
+            let mut col = 0usize;
+            let mut piece = String::new();
+            for ch in line.chars() {
+                let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+                if w == 0 {
+                    if col > start && col <= end {
+                        piece.push(ch);
+                    }
+                } else if col + w > start && col < end {
+                    piece.push(ch);
+                }
+                col += w;
+                if col >= end {
+                    break;
+                }
+            }
+            out.push(piece.trim_end().to_string());
+        }
+        let text = out.join("\n");
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    pub fn detail_all_text(&self) -> String {
+        self.detail_lines
+            .iter()
+            .map(|l| l.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn copy_detail_selection(&mut self) -> bool {
+        if let Some(text) = self.detail_selected_text() {
+            let chars = text.chars().count();
+            self.copy_with_toast(&text, &format!("选中文本（{} 字）", chars));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn copy_detail_all(&mut self) {
+        let text = self.detail_all_text();
+        if text.trim().is_empty() {
+            self.show_toast("没有可复制的详情文本", theme::MUTED);
+        } else {
+            self.copy_with_toast(&text, "详情文本");
+        }
+    }
+
+    fn select_all_detail(&mut self) {
+        if self.detail_lines.is_empty() {
+            return;
+        }
+        let last_line = self.detail_lines.len() - 1;
+        let width = self
+            .detail_view
+            .map(|r| r.width as usize)
+            .unwrap_or(1)
+            .max(1);
+        self.detail_sel = Some(DetailSelection {
+            anchor_line: 0,
+            anchor_col: 0,
+            focus_line: last_line,
+            focus_col: width - 1,
+        });
+        self.detail_dragging = false;
+        self.detail_drag_moved = false;
+        self.detail_pending_click = None;
+    }
+
+    fn open_detail_text_context(&mut self, x: u16, y: u16) {
+        let has_sel = self.detail_selected_text().is_some();
+        let has_lines = !self.detail_lines.is_empty();
+        let entries = vec![
+            MenuEntry::header("详情文本"),
+            MenuEntry::item(
+                "复制选中文本",
+                "Ctrl+C",
+                MenuAction::DetailCopySelection,
+                has_sel,
+                false,
+                false,
+            ),
+            MenuEntry::item(
+                "复制全部详情",
+                "",
+                MenuAction::DetailCopyAll,
+                has_lines,
+                false,
+                false,
+            ),
+            MenuEntry::item(
+                "全选详情文本",
+                "",
+                MenuAction::DetailSelectAll,
+                has_lines,
+                false,
+                false,
+            ),
+            MenuEntry::separator(),
+            MenuEntry::item(
+                "清除选择",
+                "Esc",
+                MenuAction::DetailClearSelection,
+                has_sel,
+                false,
+                false,
+            ),
+        ];
+        let selected = entries.iter().position(|e| e.is_selectable()).unwrap_or(0);
+        self.menu = Some(MenuState {
+            kind: MenuKind::Context,
+            title: "详情文本".to_string(),
+            summary: if has_sel {
+                "目标：已选中的详情文本".to_string()
+            } else {
+                "目标：详情面板".to_string()
+            },
+            entries,
+            selected,
+            scroll: 0,
+            x,
+            y,
+            box_rect: Rect::default(),
+            visible_rows: 8,
+            ctx: None,
+            pointer_x: x,
+            pointer_y: y,
+        });
+        self.hover = None;
+    }
+
+    fn detail_pos_from_mouse(&self, x: u16, y: u16) -> Option<(usize, usize)> {
+        let rect = self.detail_view?;
+        if rect.width == 0 || rect.height == 0 || self.detail_lines.is_empty() {
+            return None;
+        }
+        let col = (x.saturating_sub(rect.x) as usize).min(rect.width as usize - 1);
+        let line = (y.saturating_sub(rect.y) as usize).min(self.detail_lines.len() - 1);
+        Some((line, col))
+    }
+
+    fn try_start_detail_drag(&mut self, x: u16, y: u16) -> bool {
+        if self.mode != Mode::List || self.busy || self.input.is_some() || self.menu.is_some() || self.picker.is_some() {
+            return false;
+        }
+        let Some(rect) = self.detail_view else { return false };
+        if !rect_contains(rect, x, y) || self.detail_lines.is_empty() {
+            return false;
+        }
+        let hit = self.hit_at(x, y);
+        let Some((line, col)) = self.detail_pos_from_mouse(x, y) else { return false };
+        self.detail_pending_click = match hit {
+            Some(HitId::DetailFile(_)) => hit,
+            _ => None,
+        };
+        self.detail_sel = Some(DetailSelection {
+            anchor_line: line,
+            anchor_col: col,
+            focus_line: line,
+            focus_col: col,
+        });
+        self.detail_dragging = true;
+        self.detail_drag_moved = false;
+        self.hover = None;
+        true
+    }
+
+    fn update_detail_drag(&mut self, x: u16, y: u16) {
+        if !self.detail_dragging {
+            return;
+        }
+        let Some((line, col)) = self.detail_pos_from_mouse(x, y) else { return };
+        if let Some(sel) = self.detail_sel.as_mut() {
+            sel.focus_line = line;
+            sel.focus_col = col;
+        }
+        self.detail_drag_moved = true;
+    }
+
+    fn finish_detail_drag(&mut self) {
+        if !self.detail_dragging {
+            return;
+        }
+        self.detail_dragging = false;
+        self.detail_drag_moved = false;
+        let pending = self.detail_pending_click.take();
+        if self.detail_selection_range().is_none() {
+            self.detail_sel = None;
+            if let Some(HitId::DetailFile(idx)) = pending {
+                if let Some(ListRow::Repo { repo, .. }) = self.current_row() {
+                    if let Some(file) = repo.changes.get(idx) {
+                        self.enter_diff_for(&repo.abs_path, Some(&file.path));
+                    }
+                }
+            }
         }
     }
 
@@ -2455,6 +2760,7 @@ impl App {
         });
         self.diff_scroll = 0;
         self.mode = Mode::Diff;
+        self.clear_detail_selection();
         self.hover = None;
         self.load_selected_diff();
     }
@@ -2832,7 +3138,24 @@ impl App {
             return;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Char('d') | KeyCode::Char('D'))
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            if self.mode == Mode::List
+                && self.input.is_none()
+                && self.menu.is_none()
+                && self.picker.is_none()
+                && self.detail_sel.is_some()
+            {
+                if !self.copy_detail_selection() {
+                    self.show_toast("没有可复制的选中文本", theme::MUTED);
+                }
+                return;
+            }
+            self.quit = true;
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D'))
         {
             self.quit = true;
             return;
@@ -3096,7 +3419,14 @@ impl App {
             KeyCode::Left | KeyCode::Char('h') => self.collapse_or_parent(),
             KeyCode::Right | KeyCode::Char('l') => self.expand_or_enter(),
             KeyCode::Enter | KeyCode::Char('\n') => self.open_batch_menu(),
-            KeyCode::Esc => self.clear_filter_or_selection(),
+            KeyCode::Esc => {
+                if self.detail_sel.is_some() {
+                    self.clear_detail_selection();
+                    self.show_toast("已清除文本选区", theme::MUTED);
+                } else {
+                    self.clear_filter_or_selection();
+                }
+            }
             KeyCode::Char(' ') | KeyCode::Char('v') => self.toggle_selection_current(),
             _ => {}
         }
@@ -3243,10 +3573,13 @@ impl App {
             MouseEventKind::Down(MouseButton::Right) => self.handle_right_down(x, y),
             MouseEventKind::Up(_) => {
                 self.scroll_drag = None;
+                self.finish_detail_drag();
             }
             MouseEventKind::Drag(_) => {
                 if let Some(area) = self.scroll_drag {
                     self.drag_scroll(area, y);
+                } else if self.detail_dragging {
+                    self.update_detail_drag(x, y);
                 }
             }
             MouseEventKind::ScrollUp => self.handle_scroll(x, y, -3),
@@ -3266,6 +3599,9 @@ impl App {
     }
 
     fn handle_mouse_move(&mut self, x: u16, y: u16) {
+        if self.detail_dragging {
+            return;
+        }
         let hit = self.hit_at(x, y);
         if let Some(menu) = self.menu.as_mut() {
             if let Some(HitId::MenuItem(idx)) = &hit {
@@ -3382,6 +3718,9 @@ impl App {
             if kind == Some(MenuKind::Context) {
                 // 右键菜单外点击：如果是列表行/详情文件/Diff 文件则关闭并打开对应菜单；否则关闭
                 self.menu = None;
+                if self.try_start_detail_drag(x, y) {
+                    return;
+                }
                 match hit {
                     Some(HitId::ListRow(idx)) | Some(HitId::ListSel(idx)) | Some(HitId::ListFold(idx)) => {
                         self.move_cursor_to(idx);
@@ -3447,6 +3786,10 @@ impl App {
             return;
         }
         if self.busy {
+            return;
+        }
+        // 详情文本选择（点击变更文件在鼠标抬起且未拖动时触发）
+        if self.try_start_detail_drag(x, y) {
             return;
         }
         // 滚动条拖拽
@@ -3584,6 +3927,17 @@ impl App {
             let kind = self.menu.as_ref().map(|m| m.kind);
             if kind == Some(MenuKind::Context) {
                 self.menu = None;
+                if self.mode == Mode::List {
+                    if let Some(rect) = self.detail_view {
+                        if rect_contains(rect, x, y) {
+                            let sel_active = self.detail_selection_range().is_some();
+                            if sel_active || !matches!(hit, Some(HitId::DetailFile(_))) {
+                                self.open_detail_text_context(x, y);
+                                return;
+                            }
+                        }
+                    }
+                }
                 match hit {
                     Some(HitId::ListRow(idx)) | Some(HitId::ListSel(idx)) | Some(HitId::ListFold(idx)) => {
                         self.move_cursor_to(idx);
@@ -3610,6 +3964,17 @@ impl App {
             return;
         }
         let hit = self.hit_at(x, y);
+        if self.mode == Mode::List {
+            if let Some(rect) = self.detail_view {
+                if rect_contains(rect, x, y) {
+                    let sel_active = self.detail_selection_range().is_some();
+                    if sel_active || !matches!(hit, Some(HitId::DetailFile(_))) {
+                        self.open_detail_text_context(x, y);
+                        return;
+                    }
+                }
+            }
+        }
         match hit {
             Some(HitId::ListRow(idx)) | Some(HitId::ListSel(idx)) | Some(HitId::ListFold(idx)) => {
                 if self.mode != Mode::List {

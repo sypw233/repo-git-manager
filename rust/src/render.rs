@@ -50,6 +50,9 @@ impl App {
         self.hit_regions.clear();
         self.toolbar_buttons.clear();
         self.input_cursor_pos = None;
+        if self.mode != Mode::List {
+            self.clear_detail_selection();
+        }
         let area = frame.area();
         self.term_size = (area.width, area.height);
         let width = area.width.max(10);
@@ -717,6 +720,8 @@ impl App {
         let blk = block("详情", theme::ACCENT, theme::PANEL, BorderType::Plain);
         let inner = blk.inner(rect);
         frame.render_widget(blk, rect);
+        self.detail_view = Some(inner);
+        self.detail_lines.clear();
         let row = self.current_row();
         let mut lines: Vec<(Line<'static>, Option<(HitId, Color)>)> = Vec::new();
         self.detail_files.clear();
@@ -958,7 +963,13 @@ impl App {
                 ));
             }
         }
-        for (i, (line, hit)) in lines.into_iter().take(inner.height as usize).enumerate() {
+        let visible: Vec<(Line<'static>, Option<(HitId, Color)>)> =
+            lines.into_iter().take(inner.height as usize).collect();
+        for (i, (line, hit)) in visible.iter().enumerate() {
+            let plain: String = line.spans.iter().map(|sp| sp.content.as_ref()).collect();
+            self.detail_lines.push(plain);
+        }
+        for (i, (line, hit)) in visible.into_iter().enumerate() {
             let y = inner.y + i as u16;
             let (bg, rect) = match &hit {
                 Some((_, bg)) => (*bg, Rect::new(inner.x, y, inner.width, 1)),
@@ -968,6 +979,17 @@ impl App {
                 Paragraph::new(line).style(Style::default().bg(bg)),
                 rect,
             );
+            if let Some((start, end)) = self.detail_selected_cols(i, inner.width as usize) {
+                let buf = frame.buffer_mut();
+                for col in start..end {
+                    if col < inner.width as usize {
+                        if let Some(cell) = buf.cell_mut((inner.x + col as u16, y)) {
+                            cell.set_bg(theme::TEXT_SELECTED_BG);
+                            cell.set_fg(theme::BRIGHT);
+                        }
+                    }
+                }
+            }
             if let Some((id, _)) = hit {
                 self.hit_regions.push(HitRegion { rect, id });
             }
