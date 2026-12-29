@@ -203,6 +203,10 @@ impl App {
                     " 多词 AND · -词排除 · @dirty/@behind/@selected 等  Enter 确认  Esc 清除 · 可点击右侧按钮",
                     " Enter 确认 Esc 清除",
                 ),
+                Some(crate::app::InputPurpose::OpenRoot) => (
+                    " 输入目录路径（相对当前根目录，支持 ~/）· Tab 补全 · Ctrl+U 清空 · Enter 打开 · Esc 取消",
+                    " Tab 补全 Enter 打开 Esc 取消",
+                ),
                 _ => (" Enter 确认   Esc 取消 · 可点击右侧按钮", " Enter 确认 Esc 取消"),
             }
         } else if self.busy {
@@ -1892,8 +1896,9 @@ impl App {
         let label = format!("{} ", input.label);
         let label_w = display_width(&label);
         let is_filter = matches!(input.purpose, crate::app::InputPurpose::Filter);
+        let is_open_root = matches!(input.purpose, crate::app::InputPurpose::OpenRoot);
         let cancel_label = if is_filter { " 清除 Esc " } else { " 取消 Esc " };
-        let confirm_label = " 确认 Enter ";
+        let confirm_label = if is_open_root { " 打开 Enter " } else { " 确认 Enter " };
         let confirm_w = display_width(confirm_label) + 1;
         let cancel_w = display_width(cancel_label) + 1;
         let btn_total = confirm_w + cancel_w;

@@ -1,4 +1,6 @@
 use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -85,6 +87,7 @@ pub struct ToastState {
 #[derive(Debug, Clone)]
 pub enum InputPurpose {
     Filter,
+    OpenRoot,
     Prompt {
         action: ActionId,
         targets: Vec<RepoInfo>,
@@ -346,7 +349,7 @@ pub struct BatchState {
 
 #[derive(Debug)]
 pub enum AppEvent {
-    Load(LoadMessage),
+    Load { seq: u64, msg: LoadMessage },
     BatchProgress { done: usize, total: usize },
     BatchDone { results: Vec<BatchResult> },
     RepoRefreshed(RepoInfo),
@@ -385,6 +388,7 @@ pub struct App {
     pub scanning: bool,
     pub load_done: usize,
     pub load_total: usize,
+    pub load_seq: u64,
     pub busy: bool,
     pub status: (String, Color),
     pub toast: Option<ToastState>,
@@ -448,7 +452,7 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
                 ("鼠标滚轮 / 拖动滚动条", "滚动列表（不移动光标）"),
                 ("工具栏按钮", "列表顶部单行自适应按钮；窄屏自动收进 [更多 ▾] 下拉菜单，排序按钮点击弹出下拉选择"),
                 ("D 或工具栏 [仅改动]", "切换仅显示有改动/错误的仓库（过滤、仅看目录时自动展开）"),
-                ("工具栏 [全折叠]/[全展开]", "合并为一个切换按钮；键盘仍支持 Z / X"),
+                ("工具栏折叠切换按钮", "一键全折叠 / 全展开；z 折叠当前目录，键盘 Z / X 仍可用"),
                 ("输入框按钮", "输入框右侧 [确认 Enter] [取消/清除 Esc] 可点击提交或取消"),
             ],
         ),
@@ -482,6 +486,15 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
                 ("S", "切换升序 / 降序"),
                 ("点击 [排序] 按钮", "弹出下拉菜单（↑↓ + Enter / 数字键 1-8 / 鼠标点击）"),
                 ("排序指示", "列表标题如 [改动数↓]"),
+            ],
+        ),
+        (
+            "打开 / 切换目录",
+            vec![
+                ("o 或工具栏 [打开 o]", "在应用内切换扫描根目录，无需退出重开"),
+                ("输入路径", "支持绝对路径、相对当前根目录路径、~/ 开头路径；Tab 补全目录名，Ctrl+U 清空输入"),
+                ("Enter 或 [打开 Enter]", "验证并切换目录，自动清空过滤/仅改动/仅看目录/选择并重新扫描"),
+                ("Esc 或 [取消 Esc]", "取消切换，保持当前目录"),
             ],
         ),
         (
@@ -546,6 +559,7 @@ impl App {
             scanning: true,
             load_done: 0,
             load_total: 0,
+            load_seq: 0,
             busy: false,
             status: (String::new(), theme::MUTED),
             toast: None,
@@ -600,6 +614,8 @@ impl App {
         self.loading = true;
         self.load_done = 0;
         self.load_total = 0;
+        self.load_seq += 1;
+        let seq = self.load_seq;
         self.set_status("正在扫描仓库…", theme::YELLOW);
         let root = self.root.clone();
         let opts = self.opts.clone();
@@ -609,7 +625,7 @@ impl App {
             let (ltx, lrx) = mpsc::channel();
             let _handle = spawn_load_repos(root, opts, concurrency, ltx);
             while let Ok(msg) = lrx.recv() {
-                if tx.send(AppEvent::Load(msg)).is_err() {
+                if tx.send(AppEvent::Load { seq, msg }).is_err() {
                     break;
                 }
             }
@@ -855,6 +871,7 @@ impl App {
             ),
             ("refresh".to_string(), "刷新 r".to_string(), false, false),
             ("rescan".to_string(), "重扫 f".to_string(), false, false),
+            ("open_dir".to_string(), "打开 o".to_string(), false, false),
             (
                 "fold_all".to_string(),
                 if self.store.collapsed_count() > 0 {
@@ -890,6 +907,7 @@ impl App {
             "clear" => self.clear_filter_or_selection(),
             "refresh" => self.refresh_current_row(),
             "rescan" => self.start_load(true),
+            "open_dir" => self.open_root_input(),
             "fold_all" => self.toggle_collapse_all(),
             "diff" => self.enter_diff(None),
             "batch" => self.open_batch_menu(),
@@ -912,6 +930,66 @@ impl App {
         });
         self.toast = None;
         self.hover = None;
+    }
+
+    fn open_root_input(&mut self) {
+        self.input = Some(InputState {
+            purpose: InputPurpose::OpenRoot,
+            label: "打开目录".to_string(),
+            placeholder: "输入目录路径（相对当前根目录，支持 ~/，Tab 补全，Ctrl+U 清空）".to_string(),
+            value: self.root.clone(),
+            cursor: self.root.chars().count(),
+            error: None,
+            validate: None,
+        });
+        self.toast = None;
+        self.hover = None;
+    }
+
+    fn complete_root_input(&mut self) {
+        let Some(input) = self.input.as_ref() else { return };
+        let cur = input.value.clone();
+        let root = self.root.clone();
+        if let Some(done) = complete_dir_input(&root, &cur) {
+            if done != cur {
+                let n = done.chars().count();
+                if let Some(input) = self.input.as_mut() {
+                    input.value = done;
+                    input.cursor = n;
+                    input.error = None;
+                }
+            }
+        }
+    }
+
+    fn switch_root(&mut self, new_root: String) {
+        self.root = new_root.clone();
+        self.store.root = new_root.clone();
+        self.store.opts = self.opts.clone();
+        self.store.filter.clear();
+        self.store.dir_scope = None;
+        self.store.dirty_only = false;
+        self.store.selection.clear();
+        self.store.pending_remote.clear();
+        self.pending_remote.clear();
+        self.mode = Mode::List;
+        self.menu = None;
+        self.picker = None;
+        self.diff = None;
+        self.result = None;
+        self.confirm = None;
+        self.batch.selected = 0;
+        self.batch.scroll = 0;
+        self.detail_files.clear();
+        self.detail_repo_abs = None;
+        self.detail_repo_loaded_for = None;
+        self.hover = None;
+        self.toast = None;
+        self.scroll_drag = None;
+        self.diff_seq += 1;
+        self.picker_seq += 1;
+        self.start_load(true);
+        self.show_toast(&format!("已打开目录：{}", new_root), theme::ACCENT);
     }
 
     fn open_prompt(
@@ -944,6 +1022,24 @@ impl App {
     fn submit_input(&mut self) {
         let Some(input) = self.input.clone() else { return };
         match &input.purpose {
+            InputPurpose::OpenRoot => {
+                let raw = input.value.trim().to_string();
+                match resolve_dir_input(&self.root, &raw) {
+                    Err(e) => {
+                        self.set_input_error(&format!("{}（Esc 取消）", e));
+                        return;
+                    }
+                    Ok(path) => {
+                        let new_root = path.to_string_lossy().into_owned();
+                        self.input = None;
+                        if new_root == self.root {
+                            self.show_toast("已在该目录", theme::MUTED);
+                            return;
+                        }
+                        self.switch_root(new_root);
+                    }
+                }
+            }
             InputPurpose::Filter => {
                 self.input = None;
                 self.store.set_filter(&input.value);
@@ -1008,6 +1104,9 @@ impl App {
     fn cancel_input(&mut self) {
         let Some(input) = self.input.take() else { return };
         match input.purpose {
+            InputPurpose::OpenRoot => {
+                self.show_toast("已取消", theme::MUTED);
+            }
             InputPurpose::Filter => {
                 self.store.set_filter("");
                 self.rebuild_rows();
@@ -2449,7 +2548,11 @@ impl App {
 
     fn handle_app_event(&mut self, ev: AppEvent) {
         match ev {
-            AppEvent::Load(msg) => match msg {
+            AppEvent::Load { seq, msg } => {
+                if seq != self.load_seq {
+                    return;
+                }
+                match msg {
                 LoadMessage::Discovered { total } => {
                     self.load_total = total;
                     self.load_done = 0;
@@ -2469,7 +2572,8 @@ impl App {
                     self.set_status(&format!("已加载 {} 个仓库", n), theme::GREEN);
                     self.maybe_load_cursor_remote();
                 }
-            },
+                }
+            }
             AppEvent::BatchProgress { done, total } => {
                 if let Some(result) = self.result.as_mut() {
                     result.done = done;
@@ -2830,6 +2934,22 @@ impl App {
         match key.code {
             KeyCode::Esc => self.cancel_input(),
             KeyCode::Enter | KeyCode::Char('\n') => self.submit_input(),
+            KeyCode::Tab => {
+                if matches!(
+                    self.input.as_ref().map(|i| &i.purpose),
+                    Some(InputPurpose::OpenRoot)
+                ) {
+                    self.complete_root_input();
+                }
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(input) = self.input.as_mut() {
+                    input.value.clear();
+                    input.cursor = 0;
+                    input.error = None;
+                    self.on_input_changed();
+                }
+            }
             KeyCode::Backspace => {
                 if let Some(input) = self.input.as_mut() {
                     if input.cursor > 0 {
@@ -2943,6 +3063,7 @@ impl App {
                 self.set_status("已清空选择", theme::MUTED);
             }
             KeyCode::Char('f') => self.start_load(true),
+            KeyCode::Char('o') => self.open_root_input(),
             KeyCode::Char('r') => self.refresh_current_row(),
             KeyCode::Char('d') => self.enter_diff(None),
             KeyCode::Char('m') | KeyCode::F(10) => self.open_context_for_cursor(None),
@@ -3671,6 +3792,120 @@ pub fn picker_target_summary(targets: &[RepoInfo]) -> String {
     } else {
         format!("已勾选 {} 个仓库", targets.len())
     }
+}
+
+fn expand_tilde(input: &str) -> String {
+    if input == "~" {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            return home;
+        }
+    }
+    if let Some(rest) = input.strip_prefix("~/").or_else(|| input.strip_prefix("~\\")) {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            return Path::new(&home).join(rest).to_string_lossy().into_owned();
+        }
+    }
+    input.to_string()
+}
+
+fn resolve_dir_input(current_root: &str, raw: &str) -> Result<PathBuf, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("请输入目录路径".to_string());
+    }
+    let expanded = expand_tilde(raw);
+    let p = Path::new(&expanded);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        Path::new(current_root).join(p)
+    };
+    match fs::metadata(&joined) {
+        Ok(meta) if meta.is_dir() => fs::canonicalize(&joined)
+            .map_err(|e| format!("无法访问目录：{}（{}）", joined.display(), e)),
+        Ok(_) => Err(format!("不是目录：{}", joined.display())),
+        Err(_) => Err(format!("目录不存在：{}", joined.display())),
+    }
+}
+
+fn complete_dir_input(current_root: &str, raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        let base = current_root.trim_end_matches(['/', '\\']);
+        return Some(format!("{}/", base));
+    }
+    if raw == "~" {
+        return Some("~/".to_string());
+    }
+    let expanded = expand_tilde(raw);
+    let p = Path::new(&expanded);
+    let base = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        Path::new(current_root).join(p)
+    };
+    let (parent, prefix) = if raw.ends_with('/') || raw.ends_with('\\') {
+        (base.clone(), String::new())
+    } else if let Some(name) = base.file_name() {
+        (
+            base.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from(".")),
+            name.to_string_lossy().into_owned(),
+        )
+    } else {
+        (base.clone(), String::new())
+    };
+    let rd = fs::read_dir(&parent).ok()?;
+    let mut names: Vec<String> = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let is_dir = match e.file_type() {
+            Ok(t) if t.is_dir() => true,
+            Ok(t) if t.is_symlink() => fs::metadata(e.path()).map(|m| m.is_dir()).unwrap_or(false),
+            _ => false,
+        };
+        if !is_dir {
+            continue;
+        }
+        if !prefix.starts_with('.') && name.starts_with('.') {
+            continue;
+        }
+        if name.starts_with(&prefix) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    names.sort();
+    let unique = names.len() == 1;
+    let completed: String = if unique {
+        names[0].clone()
+    } else {
+        let mut lcp: Vec<char> = names[0].chars().collect();
+        for n in &names[1..] {
+            let nc: Vec<char> = n.chars().collect();
+            let mut k = 0;
+            while k < lcp.len() && k < nc.len() && lcp[k] == nc[k] {
+                k += 1;
+            }
+            lcp.truncate(k);
+            if lcp.is_empty() {
+                break;
+            }
+        }
+        lcp.into_iter().collect()
+    };
+    if completed.is_empty() {
+        return None;
+    }
+    let raw_prefix = match raw.rfind(['/', '\\']) {
+        Some(i) => &raw[..=i],
+        None => "",
+    };
+    let mut result = format!("{}{}", raw_prefix, completed);
+    if unique {
+        result.push('/');
+    }
+    Some(result)
 }
 
 fn char_to_byte(s: &str, char_idx: usize) -> usize {
