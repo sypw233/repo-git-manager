@@ -177,6 +177,7 @@ pub struct ToastState {
 pub enum InputPurpose {
     PushTarget(Box<PickerState>),
     Filter,
+    Province,
     OpenRoot,
     Prompt {
         action: ActionId,
@@ -534,6 +535,7 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
             "过滤（支持组合语法）",
             vec![
                 ("/", "打开过滤输入框，输入实时生效"),
+                ("p 或工具栏 [省份]", "输入两位省份代码（如 sx），Enter 应用，Esc 清除省份"),
                 ("空格分隔多词", "多个关键词 AND 匹配（路径/分支/upstream/最近提交）"),
                 ("-关键词", "排除包含该关键词的仓库"),
                 ("@dirty / @clean", "有改动或错误 / 干净仓库"),
@@ -981,6 +983,12 @@ impl App {
         vec![
             ("filter".to_string(), "过滤 /".to_string(), false, false),
             (
+                "province".to_string(),
+                format!("省份 {} p", self.opts.province.as_deref().unwrap_or("全部")),
+                self.opts.province.is_some(),
+                false,
+            ),
+            (
                 "sort".to_string(),
                 format!("排序 {} ▾", self.store.sort.label()),
                 self.menu.as_ref().map(|m| m.kind == MenuKind::Sort).unwrap_or(false),
@@ -1031,6 +1039,7 @@ impl App {
         }
         match key {
             "filter" => self.open_filter_input(),
+            "province" => self.open_province_input(),
             "sort" => self.open_sort_popup(),
             "dirty" => self.toggle_dirty_only(),
             "select_all" => {
@@ -1066,6 +1075,38 @@ impl App {
         });
         self.toast = None;
         self.hover = None;
+    }
+
+    fn open_province_input(&mut self) {
+        let value = self.opts.province.clone().unwrap_or_default();
+        self.input = Some(InputState {
+            purpose: InputPurpose::Province,
+            label: "省份".to_string(),
+            placeholder: "两位英文字母，如 sx（留空显示全部省份）".to_string(),
+            cursor: value.chars().count(),
+            value,
+            error: None,
+            validate: None,
+        });
+        self.toast = None;
+        self.hover = None;
+    }
+
+    fn apply_province(&mut self, code: &str) {
+        let code = code.trim();
+        if !code.is_empty() && !crate::discover::is_province_code(code) {
+            self.set_input_error("省份代码须为两位英文字母，例如 sx");
+            return;
+        }
+        self.input = None;
+        let province = (!code.is_empty()).then(|| code.to_ascii_lowercase());
+        if self.opts.province == province {
+            self.set_status("省份设置未变", theme::MUTED);
+            return;
+        }
+        self.opts.province = province.clone();
+        self.store.opts.province = province;
+        self.start_load(true);
     }
 
     fn open_root_input(&mut self) {
@@ -1159,6 +1200,7 @@ impl App {
         let Some(input) = self.input.clone() else { return };
         match &input.purpose {
             InputPurpose::PushTarget(_) => unreachable!(),
+            InputPurpose::Province => self.apply_province(&input.value),
             InputPurpose::OpenRoot => {
                 let raw = input.value.trim().to_string();
                 match resolve_dir_input(&self.root, &raw) {
@@ -1292,6 +1334,7 @@ impl App {
         match input.purpose {
             InputPurpose::PushTarget(picker) => self.picker = Some(*picker),
             InputPurpose::OpenRoot | InputPurpose::SettingText { .. } => {}
+            InputPurpose::Province => self.apply_province(""),
             InputPurpose::Filter => {
                 self.store.set_filter("");
                 self.rebuild_rows();
@@ -2732,6 +2775,7 @@ impl App {
             KeyCode::Char('?') => self.open_help(),
             KeyCode::Char(',') => self.open_settings(),
             KeyCode::Char('/') => self.open_filter_input(),
+            KeyCode::Char('p') => self.open_province_input(),
             KeyCode::Char('D') => self.toggle_dirty_only(),
             KeyCode::Char('s') => self.cycle_sort(),
             KeyCode::Char('S') => self.toggle_sort_dir(),

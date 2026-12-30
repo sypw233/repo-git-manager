@@ -300,6 +300,10 @@ impl App {
                     " 多词 AND · -词排除 · @dirty/@behind/@selected 等  Enter 确认  Esc 清除",
                     " Enter 确认 Esc 清除",
                 ),
+                Some(crate::app::InputPurpose::Province) => (
+                    " 省份代码如 sx · Enter 应用 · Esc 清除省份",
+                    " Enter 应用 Esc 清除",
+                ),
                 Some(crate::app::InputPurpose::OpenRoot) => (
                     " 输入目录路径（相对当前根目录，支持 ~/）· Tab 补全 · Ctrl+U 清空 · Enter 打开 · Esc 取消",
                     " Tab 补全 Enter 打开 Esc 取消",
@@ -1455,7 +1459,10 @@ impl App {
         frame.render_widget(blk, rect);
         let y = inner.y;
 
-        let is_filter = matches!(input.purpose, crate::app::InputPurpose::Filter);
+        let is_filter = matches!(
+            input.purpose,
+            crate::app::InputPurpose::Filter | crate::app::InputPurpose::Province
+        );
         let is_open_root = matches!(input.purpose, crate::app::InputPurpose::OpenRoot);
         let cancel_label = if is_filter { " 清除 Esc " } else { " 取消 Esc " };
         let confirm_label = if is_open_root { " 打开 Enter " } else { " 确认 Enter " };

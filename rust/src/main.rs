@@ -49,7 +49,7 @@ fn help_text() -> String {
         "repo-git-manager {} — TUI Git 仓库批量管理工具\n\n\
 用法：\n  repo-git-manager [目录] [选项]\n  repo-git-manager --dir <目录> [选项]\n\n\
 目录选择：\n  不传目录参数时直接使用当前工作目录；支持相对路径、绝对路径与 ~/ 开头路径。\n  也可通过环境变量 REPO_MANAGER_ROOT 指定默认目录（优先级低于命令行目录参数）。\n\n\
-选项：\n  -d, --dir <目录>        指定要扫描的根目录（等价于位置参数）\n      --root <目录>       同 --dir\n  -i, --ignore <名称>     忽略扫描目录（可重复，如 --ignore build --ignore dist）\n  -h, --help              显示帮助\n  -v, --version           显示版本\n\n\
+选项：\n  -d, --dir <目录>        指定要扫描的根目录（等价于位置参数）\n      --root <目录>       同 --dir\n  -i, --ignore <名称>     忽略扫描目录（可重复，如 --ignore build --ignore dist）\n  -p, --province <代码>   筛选 cmcc_XX 仓库，例如 -p sx（两位英文字母）\n  -h, --help              显示帮助\n  -v, --version           显示版本\n\n\
 示例：\n  repo-git-manager\n  repo-git-manager /path/to/projects\n  repo-git-manager --dir ../projects --ignore node_modules\n",
         VERSION
     )
@@ -70,6 +70,7 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut help = false;
     let mut version = false;
     let mut ignore: HashSet<String> = HashSet::new();
+    let mut province = None;
     let mut i = 0;
     while i < args.len() {
         let item = &args[i];
@@ -110,6 +111,18 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
             if !v.is_empty() {
                 ignore.insert(v.to_string());
             }
+        } else if item == "-p" || item == "--province" || item.starts_with("--province=") {
+            let code = match item.strip_prefix("--province=") {
+                Some(value) => value,
+                None => {
+                    i += 1;
+                    args.get(i).ok_or("缺少省份代码，例如 -p sx")?.as_str()
+                }
+            };
+            if !discover::is_province_code(code) {
+                return Err("省份代码须为两位英文字母，例如 sx".to_string());
+            }
+            province = Some(code.to_ascii_lowercase());
         } else if item == "--" {
             let rest: Vec<String> = args[i + 1..].to_vec();
             if !rest.is_empty() {
@@ -148,7 +161,7 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     let root = root_path.to_string_lossy().into_owned();
     Ok(Cli {
         root,
-        opts: DiscoverOptions::with_ignore(ignore),
+        opts: DiscoverOptions { ignore, province, ..Default::default() },
         help,
         version,
     })

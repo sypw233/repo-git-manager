@@ -28,15 +28,10 @@ pub struct DiscoverOptions {
     pub nested_depth: usize,
     pub follow_symlinks: bool,
     pub ignore: HashSet<String>,
+    pub province: Option<String>,
 }
 
 impl DiscoverOptions {
-    pub fn with_ignore(ignore: HashSet<String>) -> Self {
-        DiscoverOptions {
-            ignore,
-            ..Default::default()
-        }
-    }
     pub fn max_depth(&self) -> usize {
         if self.max_depth == 0 {
             12
@@ -94,8 +89,35 @@ pub fn discover_repos(root_abs: &str, opts: &DiscoverOptions) -> Vec<String> {
         &mut found,
         &mut visited,
     );
+    if let Some(province) = &opts.province {
+        found.retain(|path| matches_province(Path::new(path), province));
+    }
     found.sort();
     found
+}
+
+pub fn is_province_code(code: &str) -> bool {
+    code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn matches_province(path: &Path, province: &str) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return true;
+    };
+    match name.split_once('_') {
+        Some((prefix, code)) if prefix.eq_ignore_ascii_case("cmcc") && is_province_code(code) => {
+            code.eq_ignore_ascii_case(province)
+        }
+        _ => true,
+    }
+}
+
+#[test]
+fn province_only_filters_exact_cmcc_repo_names() {
+    for path in ["a/cmcc_sx", "CMCC_SX", "cmcc_common", "cmcc_bj/other", "other_bj"] {
+        assert!(matches_province(Path::new(path), "sx"), "{path}");
+    }
+    assert!(!matches_province(Path::new("a/cmcc_bj"), "sx"));
 }
 
 #[allow(clippy::too_many_arguments)]
