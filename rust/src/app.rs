@@ -20,7 +20,7 @@ use crate::acp;
 use crate::clipboard::copy_text;
 use crate::config::Config;
 use crate::diff::load_file_diff;
-use crate::discover::{map_pool, spawn_load_repos, DiscoverOptions, LoadMessage};
+use crate::discover::{map_pool, spawn_load_repos, DiscoverOptions, LoadMessage, RepoRule};
 use crate::git::{commit_selected, load_remote_for, read_repo_status};
 use crate::refs::{list_branches, list_commits, BranchList};
 use crate::store::RepoStore;
@@ -50,6 +50,10 @@ pub enum HitId {
     InputConfirm,
     InputReset,
     InputCancel,
+    RuleMatch,
+    RuleKeep,
+    RuleTemplate,
+    RuleClear,
     ListRow(usize),
     ListSel(usize),
     ListFold(usize),
@@ -177,6 +181,7 @@ pub struct ToastState {
 pub enum InputPurpose {
     PushTarget(Box<PickerState>),
     Filter,
+    RepoRule(RuleInput),
     OpenRoot,
     Prompt {
         action: ActionId,
@@ -364,6 +369,8 @@ mod context;
 mod diff;
 mod picker;
 mod push;
+mod rules;
+pub use rules::RuleInput;
 mod settings;
 mod pages;
 pub use pages::*;
@@ -534,6 +541,7 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
             "过滤（支持组合语法）",
             vec![
                 ("/", "打开过滤输入框，输入实时生效"),
+                ("p 或工具栏 [仓库规则]", "Tab 切换匹配/保留规则，F2 切换模板，Enter 应用，Ctrl+R 清除，Esc 取消"),
                 ("空格分隔多词", "多个关键词 AND 匹配（路径/分支/upstream/最近提交）"),
                 ("-关键词", "排除包含该关键词的仓库"),
                 ("@dirty / @clean", "有改动或错误 / 干净仓库"),
@@ -857,31 +865,19 @@ impl App {
 
     fn toggle_collapse_current(&mut self) {
         let Some(row) = self.current_row() else { return };
-        match row {
-            ListRow::Dir { dir, .. } => self.toggle_collapse_dir(&dir),
-            ListRow::Repo { path, .. } => {
-                if let Some(parent) = RepoStore::parent_dir_of_path(&path) {
-                    self.toggle_collapse_dir(&parent);
-                }
-            }
+        if let ListRow::Dir { dir, .. } = &row {
+            self.toggle_collapse_dir(dir);
+        } else if let Some(parent) = row.parent_dir() {
+            self.toggle_collapse_dir(parent);
         }
     }
 
     fn collapse_or_parent(&mut self) {
         let Some(row) = self.current_row() else { return };
-        match &row {
-            ListRow::Dir { dir, collapsed, .. } => {
-                if !*collapsed {
-                    self.toggle_collapse_dir(dir);
-                } else if let Some(parent) = RepoStore::parent_dir_of_path(dir) {
-                    self.move_to_dir(&parent);
-                }
-            }
-            ListRow::Repo { path, .. } => {
-                if let Some(parent) = RepoStore::parent_dir_of_path(path) {
-                    self.move_to_dir(&parent);
-                }
-            }
+        if let ListRow::Dir { dir, collapsed: false, .. } = &row {
+            self.toggle_collapse_dir(dir);
+        } else if let Some(parent) = row.parent_dir() {
+            self.move_to_dir(parent);
         }
     }
 
@@ -981,6 +977,12 @@ impl App {
         vec![
             ("filter".to_string(), "过滤 /".to_string(), false, false),
             (
+                "repo_rule".to_string(),
+                self.rule_button_label(),
+                self.opts.rule.is_some(),
+                false,
+            ),
+            (
                 "sort".to_string(),
                 format!("排序 {} ▾", self.store.sort.label()),
                 self.menu.as_ref().map(|m| m.kind == MenuKind::Sort).unwrap_or(false),
@@ -1031,6 +1033,7 @@ impl App {
         }
         match key {
             "filter" => self.open_filter_input(),
+            "repo_rule" => self.open_rule_input(),
             "sort" => self.open_sort_popup(),
             "dirty" => self.toggle_dirty_only(),
             "select_all" => {
@@ -1159,6 +1162,12 @@ impl App {
         let Some(input) = self.input.clone() else { return };
         match &input.purpose {
             InputPurpose::PushTarget(_) => unreachable!(),
+            InputPurpose::RepoRule(editor) => {
+                match editor.resolve(&input.value, &self.config.repo_rules) {
+                    Ok(rule) => self.apply_rule(Some(rule)),
+                    Err(error) => self.set_input_error(&error),
+                }
+            }
             InputPurpose::OpenRoot => {
                 let raw = input.value.trim().to_string();
                 match resolve_dir_input(&self.root, &raw) {
@@ -1292,6 +1301,7 @@ impl App {
         match input.purpose {
             InputPurpose::PushTarget(picker) => self.picker = Some(*picker),
             InputPurpose::OpenRoot | InputPurpose::SettingText { .. } => {}
+            InputPurpose::RepoRule(_) => self.set_status("已取消编辑仓库规则", theme::MUTED),
             InputPurpose::Filter => {
                 self.store.set_filter("");
                 self.rebuild_rows();
@@ -2615,6 +2625,22 @@ impl App {
     }
 
     fn handle_input_key(&mut self, key: KeyEvent) {
+        if let Some(InputPurpose::RepoRule(editor)) = self.input.as_ref().map(|i| &i.purpose) {
+            match key.code {
+                KeyCode::Char('r' | 'R') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return self.apply_rule(None);
+                }
+                KeyCode::F(2) => return self.next_rule_template(),
+                KeyCode::Tab | KeyCode::BackTab => {
+                    if let RuleInput::Manual { keep_focused, .. } = editor {
+                        return self.focus_rule_field(!keep_focused);
+                    }
+                }
+                KeyCode::Down => return self.focus_rule_field(true),
+                KeyCode::Up => return self.focus_rule_field(false),
+                _ => {}
+            }
+        }
         if self.editing_prompt() {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             match key.code {
@@ -2732,6 +2758,7 @@ impl App {
             KeyCode::Char('?') => self.open_help(),
             KeyCode::Char(',') => self.open_settings(),
             KeyCode::Char('/') => self.open_filter_input(),
+            KeyCode::Char('p') => self.open_rule_input(),
             KeyCode::Char('D') => self.toggle_dirty_only(),
             KeyCode::Char('s') => self.cycle_sort(),
             KeyCode::Char('S') => self.toggle_sort_dir(),
@@ -3076,6 +3103,7 @@ impl App {
             Some(HitId::InputConfirm) => Some(HitId::InputConfirm),
             Some(HitId::InputReset) => Some(HitId::InputReset),
             Some(HitId::InputCancel) => Some(HitId::InputCancel),
+            Some(HitId::RuleTemplate | HitId::RuleClear) => hit.clone(),
             Some(HitId::BatchBack) => Some(HitId::BatchBack),
             Some(HitId::BatchItem(i)) => Some(HitId::BatchItem(*i)),
             Some(HitId::ConfirmYes) => Some(HitId::ConfirmYes),
@@ -3202,6 +3230,10 @@ impl App {
         if self.input.is_some() {
             match self.hit_at(x, y) {
                 Some(HitId::InputReset) => self.reset_prompt(),
+                Some(HitId::RuleMatch) => self.focus_rule_field(false),
+                Some(HitId::RuleKeep) => self.focus_rule_field(true),
+                Some(HitId::RuleTemplate) => self.next_rule_template(),
+                Some(HitId::RuleClear) => self.apply_rule(None),
                 Some(HitId::InputConfirm) => {
                     self.submit_input();
                 }

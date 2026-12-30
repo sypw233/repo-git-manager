@@ -19,6 +19,7 @@ mod diff;
 mod picker;
 mod settings;
 mod result;
+mod rules;
 
 type ButtonLayout<K> = (Vec<(K, String, bool, u16, u16)>, Option<u16>, Vec<(String, String)>);
 
@@ -161,6 +162,8 @@ impl App {
             self.draw_picker(frame, area);
         } else if self.editing_prompt() {
             self.draw_prompt_editor(frame, area);
+        } else if matches!(self.input.as_ref().map(|i| &i.purpose), Some(crate::app::InputPurpose::RepoRule(_))) {
+            self.draw_rule_editor(frame, area);
         } else if self.input.is_some() {
             let mut rect = centered(area, 78, 6);
             if filtering { rect.y = area.bottom() - rect.height - 1; }
@@ -299,6 +302,10 @@ impl App {
                 Some(crate::app::InputPurpose::Filter) => (
                     " 多词 AND · -词排除 · @dirty/@behind/@selected 等  Enter 确认  Esc 清除",
                     " Enter 确认 Esc 清除",
+                ),
+                Some(crate::app::InputPurpose::RepoRule(_)) => (
+                    " Tab 切换输入框 · Enter 应用 · Ctrl+R 清除规则 · Esc 取消",
+                    " Enter 应用 Esc 取消",
                 ),
                 Some(crate::app::InputPurpose::OpenRoot) => (
                     " 输入目录路径（相对当前根目录，支持 ~/）· Tab 补全 · Ctrl+U 清空 · Enter 打开 · Esc 取消",
@@ -745,7 +752,12 @@ impl App {
                     let path_w = row_w
                         .saturating_sub(4 + indent_w + 2 + branch_w + sync_w)
                         .max(6);
-                    let name = fit(&truncate(&repo.name, path_w), path_w);
+                    let label = if repo.path == "." {
+                        &repo.name
+                    } else {
+                        repo.path.splitn(*depth + 1, '/').last().unwrap_or(&repo.name)
+                    };
+                    let name = fit(&truncate(label, path_w), path_w);
                     let name_color = if repo.error.is_some() {
                         theme::RED
                     } else if is_cursor || is_hover || selected {

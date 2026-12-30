@@ -7,7 +7,27 @@ use serde_json::{json, Value};
 use crate::types::SortField;
 
 #[derive(Clone, Debug)]
+pub struct RuleTemplate {
+    pub name: String,
+    pub pattern: String,
+    pub keep: String,
+}
+
+impl RuleTemplate {
+    fn from_json(entry: &Value) -> Option<Self> {
+        let name = entry["name"].as_str()?.trim();
+        let pattern = entry["match"].as_str()?.trim();
+        let keep = entry["keep"].as_str()?.trim();
+        if name.is_empty() || name.contains('=') || pattern.is_empty() || keep.is_empty() {
+            return None;
+        }
+        Some(Self { name: name.into(), pattern: pattern.into(), keep: keep.into() })
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Config {
+    pub repo_rules: Vec<RuleTemplate>,
     pub acp_command: String,
     pub acp_timeout: u64,
     pub acp_model: String,
@@ -26,6 +46,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            repo_rules: Vec::new(),
             acp_command: "opencode acp".to_string(),
             acp_timeout: 90,
             acp_model: String::new(),
@@ -123,6 +144,9 @@ impl Config {
         let Ok(v) = serde_json::from_str::<Value>(&text) else {
             return cfg;
         };
+        if let Some(rules) = v["repo_rules"].as_array() {
+            cfg.repo_rules = rules.iter().filter_map(RuleTemplate::from_json).collect();
+        }
         if let Some(s) = v.get("acp_command").and_then(|x| x.as_str()) {
             if !s.trim().is_empty() {
                 cfg.acp_command = s.trim().to_string();
@@ -168,6 +192,9 @@ impl Config {
             }
         }
         let value = json!({
+            "repo_rules": self.repo_rules.iter().map(|t| json!({
+                "name": t.name, "match": t.pattern, "keep": t.keep,
+            })).collect::<Vec<_>>(),
             "acp_command": self.acp_command,
             "acp_timeout": self.acp_timeout,
             "acp_model": self.acp_model,
