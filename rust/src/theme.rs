@@ -15,7 +15,6 @@ pub const YELLOW: Color = Color::Rgb(0xfa, 0xcc, 0x15);
 pub const RED: Color = Color::Rgb(0xf8, 0x71, 0x71);
 pub const MAGENTA: Color = Color::Rgb(0xc0, 0x84, 0xfc);
 pub const CURSOR_BG: Color = Color::Rgb(0x1e, 0x3a, 0x5f);
-pub const SELECTED_BG: Color = Color::Rgb(0x14, 0x32, 0x4a);
 pub const GROUP_FG: Color = Color::Rgb(0x7d, 0xd3, 0xfc);
 pub const BUTTON_BG: Color = Color::Rgb(0x1e, 0x29, 0x3b);
 pub const DANGER_BG: Color = Color::Rgb(0xb9, 0x1c, 0x1c);

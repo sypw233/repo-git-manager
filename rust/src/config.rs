@@ -11,11 +11,16 @@ pub struct Config {
     pub acp_command: String,
     pub acp_timeout: u64,
     pub acp_model: String,
+    pub commit_prompt: String,
     pub concurrency: usize,
     pub default_sort: SortField,
     pub default_sort_desc: bool,
     pub default_dirty_only: bool,
     pub auto_remote: bool,
+    pub sync_output: Option<bool>,
+    pub low_bandwidth: bool,
+    pub dim_popups: bool,
+    pub menu_shadow: bool,
 }
 
 impl Default for Config {
@@ -24,11 +29,16 @@ impl Default for Config {
             acp_command: "opencode acp".to_string(),
             acp_timeout: 90,
             acp_model: String::new(),
+            commit_prompt: String::new(),
             concurrency: 8,
             default_sort: SortField::Path,
             default_sort_desc: false,
             default_dirty_only: false,
             auto_remote: true,
+            sync_output: None,
+            low_bandwidth: false,
+            dim_popups: false,
+            menu_shadow: true,
         }
     }
 }
@@ -141,6 +151,11 @@ impl Config {
         if let Some(b) = v.get("auto_remote").and_then(|x| x.as_bool()) {
             cfg.auto_remote = b;
         }
+        cfg.sync_output = v["sync_output"].as_bool();
+        cfg.commit_prompt = v["commit_prompt"].as_str().unwrap_or_default().to_string();
+        cfg.low_bandwidth = v["low_bandwidth"].as_bool().unwrap_or(cfg.low_bandwidth);
+        cfg.dim_popups = v["dim_popups"].as_bool().unwrap_or(cfg.dim_popups);
+        cfg.menu_shadow = v["menu_shadow"].as_bool().unwrap_or(cfg.menu_shadow);
         cfg
     }
 
@@ -156,11 +171,16 @@ impl Config {
             "acp_command": self.acp_command,
             "acp_timeout": self.acp_timeout,
             "acp_model": self.acp_model,
+            "commit_prompt": self.commit_prompt,
             "concurrency": self.concurrency,
             "default_sort": sort_to_str(self.default_sort),
             "default_sort_desc": self.default_sort_desc,
             "default_dirty_only": self.default_dirty_only,
             "auto_remote": self.auto_remote,
+            "sync_output": self.sync_output,
+            "low_bandwidth": self.low_bandwidth,
+            "dim_popups": self.dim_popups,
+            "menu_shadow": self.menu_shadow,
         });
         let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
         fs::write(&path, format!("{}\n", text)).map_err(|e| format!("写入配置失败: {}", e))

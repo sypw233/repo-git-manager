@@ -2,10 +2,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Mutex};
 
 use crate::git::read_repo_status;
-use crate::types::{LoadProgress, RepoInfo};
+use crate::types::RepoInfo;
 
 pub const SKIP_DIRS: &[&str] = &[
     ".repo",
@@ -127,7 +127,7 @@ fn walk(
     let mut symlinks: Vec<PathBuf> = Vec::new();
     let mut has_git = false;
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(name) = entry.file_name().into_string() else { continue };
         let ft = match entry.file_type() {
             Ok(ft) => ft,
             Err(_) => continue,
@@ -148,7 +148,8 @@ fn walk(
     }
     let mut limit = limit;
     if has_git && is_valid_git_marker(dir) {
-        found.push(dir.to_string_lossy().into_owned());
+        let Some(path) = dir.to_str() else { return };
+        found.push(path.to_owned());
         limit = limit.min(depth + nested_depth);
     }
     for d in dirs {
@@ -215,42 +216,6 @@ where
         .collect()
 }
 
-pub fn load_repos(
-    root_abs: &str,
-    opts: &DiscoverOptions,
-    concurrency: usize,
-    on_progress: Option<&(dyn Fn(LoadProgress) + Sync)>,
-) -> Vec<RepoInfo> {
-    let paths = discover_repos(root_abs, opts);
-    let total = paths.len();
-    let done = AtomicUsize::new(0);
-    let results: Mutex<Vec<Option<RepoInfo>>> = Mutex::new((0..total).map(|_| None).collect());
-    let workers = concurrency.max(1).min(total.max(1));
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| loop {
-                let idx = next.fetch_add(1, Ordering::SeqCst);
-                if idx >= total {
-                    break;
-                }
-                let info = read_repo_status(root_abs, &paths[idx]);
-                results.lock().unwrap()[idx] = Some(info);
-                let d = done.fetch_add(1, Ordering::SeqCst) + 1;
-                if let Some(cb) = on_progress {
-                    cb(LoadProgress { done: d, total });
-                }
-            });
-        }
-    });
-    results
-        .into_inner()
-        .unwrap()
-        .into_iter()
-        .map(|x| x.expect("load_repos result missing"))
-        .collect()
-}
-
 /// 后台异步加载版本：每完成一个仓库发送一次进度，全部完成后发送结果。
 pub fn spawn_load_repos(
     root_abs: String,
@@ -262,42 +227,14 @@ pub fn spawn_load_repos(
         let paths = discover_repos(&root_abs, &opts);
         let total = paths.len();
         let _ = tx.send(LoadMessage::Discovered { total });
-        if total == 0 {
-            let _ = tx.send(LoadMessage::Done {
-                repos: Vec::new(),
-                elapsed_ms: 0,
-            });
-            return;
-        }
-        let results: Mutex<Vec<Option<RepoInfo>>> = Mutex::new((0..total).map(|_| None).collect());
-        let next = AtomicUsize::new(0);
         let done = AtomicUsize::new(0);
-        let workers = concurrency.max(1).min(total);
-        let tx_ref = &tx;
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| loop {
-                    let idx = next.fetch_add(1, Ordering::SeqCst);
-                    if idx >= total {
-                        break;
-                    }
-                    let info = read_repo_status(&root_abs, &paths[idx]);
-                    results.lock().unwrap()[idx] = Some(info);
-                    let d = done.fetch_add(1, Ordering::SeqCst) + 1;
-                    let _ = tx_ref.send(LoadMessage::Progress { done: d, total });
-                });
-            }
+        let repos = map_pool(&paths, concurrency, |path, _| {
+            let info = read_repo_status(&root_abs, path);
+            let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+            let _ = tx.send(LoadMessage::Progress { done, total });
+            info
         });
-        let repos = results
-            .into_inner()
-            .unwrap()
-            .into_iter()
-            .flatten()
-            .collect();
-        let _ = tx.send(LoadMessage::Done {
-            repos,
-            elapsed_ms: 0,
-        });
+        let _ = tx.send(LoadMessage::Done { repos });
     })
 }
 
@@ -305,5 +242,5 @@ pub fn spawn_load_repos(
 pub enum LoadMessage {
     Discovered { total: usize },
     Progress { done: usize, total: usize },
-    Done { repos: Vec<RepoInfo>, elapsed_ms: u64 },
+    Done { repos: Vec<RepoInfo> },
 }

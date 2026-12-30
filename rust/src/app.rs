@@ -13,16 +13,16 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 
 use crate::actions::{
-    action_command, action_steps, actions, file_actions, find_action, find_action_by_key,
+    actions, find_action, find_action_by_key,
     unavailable_reason, validate_action_arg, ActionDef,
 };
 use crate::acp;
 use crate::clipboard::copy_text;
 use crate::config::Config;
 use crate::diff::load_file_diff;
-use crate::discover::{spawn_load_repos, DiscoverOptions, LoadMessage};
+use crate::discover::{map_pool, spawn_load_repos, DiscoverOptions, LoadMessage};
 use crate::git::{commit_selected, load_remote_for, read_repo_status};
-use crate::refs::{list_branches, list_commits};
+use crate::refs::{list_branches, list_commits, BranchList};
 use crate::store::RepoStore;
 use crate::theme;
 use crate::types::{
@@ -48,6 +48,7 @@ pub enum HitId {
     Toolbar(String),
     MenuItem(usize),
     InputConfirm,
+    InputReset,
     InputCancel,
     ListRow(usize),
     ListSel(usize),
@@ -82,7 +83,9 @@ pub enum HitId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollArea {
+    Confirm,
     List,
+    DiffFiles,
     Diff,
     Result,
     Help,
@@ -97,45 +100,55 @@ pub enum SettingField {
     AcpCommand,
     AcpTimeout,
     AcpModel,
+    CommitPrompt,
     Concurrency,
     DefaultSort,
     DefaultSortDesc,
     DefaultDirtyOnly,
     AutoRemote,
+    SyncOutput,
+    LowBandwidth,
+    DimPopups,
+    MenuShadow,
+    Diagnostics,
 }
 
 impl SettingField {
-    pub const ALL: [SettingField; 8] = [
+    pub const ALL: [SettingField; 14] = [
         SettingField::AcpCommand,
         SettingField::AcpTimeout,
         SettingField::AcpModel,
+        SettingField::CommitPrompt,
         SettingField::Concurrency,
         SettingField::DefaultSort,
         SettingField::DefaultSortDesc,
         SettingField::DefaultDirtyOnly,
         SettingField::AutoRemote,
+        SettingField::SyncOutput,
+        SettingField::LowBandwidth,
+        SettingField::DimPopups,
+        SettingField::MenuShadow,
+        SettingField::Diagnostics,
     ];
     pub fn label(self) -> &'static str {
         match self {
             SettingField::AcpCommand => "ACP 命令",
             SettingField::AcpTimeout => "ACP 超时（秒）",
             SettingField::AcpModel => "AI 模型",
+            SettingField::CommitPrompt => "AI 提交提示词",
             SettingField::Concurrency => "扫描并发数",
             SettingField::DefaultSort => "默认排序",
             SettingField::DefaultSortDesc => "默认排序方向",
             SettingField::DefaultDirtyOnly => "启动仅看改动",
             SettingField::AutoRemote => "自动获取远端",
+            SettingField::SyncOutput => "同步更新",
+            SettingField::LowBandwidth => "低带宽模式",
+            SettingField::DimPopups => "大弹窗压暗背景",
+            SettingField::MenuShadow => "菜单阴影",
+            SettingField::Diagnostics => "渲染诊断",
         }
     }
-    pub fn is_text(self) -> bool {
-        matches!(
-            self,
-            SettingField::AcpCommand
-                | SettingField::AcpTimeout
-                | SettingField::AcpModel
-                | SettingField::Concurrency
-        )
-    }
+
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +175,7 @@ pub struct ToastState {
 
 #[derive(Debug, Clone)]
 pub enum InputPurpose {
+    PushTarget(Box<PickerState>),
     Filter,
     OpenRoot,
     Prompt {
@@ -214,7 +228,7 @@ pub enum MenuAction {
     ContextCopyRemote,
     DirToggleCollapse(String),
     DirOnly(String),
-    DirSelect { dir: String, select: bool },
+    DirSelect,
     DirCopy { dir: String, abs: bool },
     FileOpenDiff,
     FileAction(ActionId),
@@ -298,7 +312,6 @@ pub enum ContextTarget {
     Repo {
         targets: Vec<RepoInfo>,
         summary: String,
-        single: bool,
     },
     Dir {
         dir: String,
@@ -306,9 +319,8 @@ pub enum ContextTarget {
         summary: String,
     },
     File {
-        repo_path: String,
         repo_abs: String,
-        repo: RepoInfo,
+        repo: Box<RepoInfo>,
         file: ChangedFile,
         display_path: String,
         from_diff: bool,
@@ -316,11 +328,11 @@ pub enum ContextTarget {
 }
 
 impl ContextTarget {
-    pub fn targets(&self) -> Vec<RepoInfo> {
+    fn into_targets(self) -> Vec<RepoInfo> {
         match self {
-            ContextTarget::Repo { targets, .. } => targets.clone(),
-            ContextTarget::Dir { repos, .. } => repos.clone(),
-            ContextTarget::File { repo, .. } => vec![repo.clone()],
+            ContextTarget::Repo { targets, .. } => targets,
+            ContextTarget::Dir { repos, .. } => repos,
+            ContextTarget::File { repo, .. } => vec![*repo],
         }
     }
     pub fn summary(&self) -> String {
@@ -345,112 +357,26 @@ pub struct MenuState {
     pub box_rect: Rect,
     pub visible_rows: usize,
     pub ctx: Option<ContextTarget>,
-    pub pointer_x: u16,
-    pub pointer_y: u16,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PickerKind {
-    Branch,
-    Commit,
-    Model,
-}
-
-#[derive(Debug, Clone)]
-pub struct PickerItem {
-    pub label: String,
-    pub hint: String,
-    pub active: bool,
-    pub disabled: bool,
-    pub reason: String,
-    pub value: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct PickerButton {
-    pub id: String,
-    pub label: String,
-    pub danger: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct PickerState {
-    pub kind: PickerKind,
-    pub title: String,
-    pub summary: String,
-    pub items: Vec<PickerItem>,
-    pub selected: usize,
-    pub scroll: usize,
-    pub loading: bool,
-    pub loading_more: bool,
-    pub error: Option<String>,
-    pub empty_text: String,
-    pub has_more: bool,
-    pub action: ActionId,
-    pub targets: Vec<RepoInfo>,
-    pub primary_path: String,
-    pub origin_batch: bool,
-    pub skip_unavailable: bool,
-    pub seq: u64,
-    pub buttons: Vec<PickerButton>,
-    pub box_rect: Rect,
-    pub list_height: usize,
-    pub scroll_max: usize,
-}
-
-#[derive(Debug, Clone)]
-pub struct DiffState {
-    pub repo: RepoInfo,
-    pub files: Vec<ChangedFile>,
-    pub selected: usize,
-    pub file_scroll: usize,
-    pub scroll: usize,
-    pub diff: Option<FileDiff>,
-    pub loading: bool,
-    pub error: Option<String>,
-    pub seq: u64,
-    pub view_h: usize,
-    pub max_scroll: usize,
-    pub files_view_h: usize,
-}
-
-#[derive(Debug, Clone)]
-pub struct ResultState {
-    pub action: ActionId,
-    pub title: String,
-    pub results: Vec<BatchResult>,
-    pub total: usize,
-    pub done: usize,
-    pub executing: bool,
-    pub scroll: usize,
-    pub view_h: usize,
-    pub max_scroll: usize,
-}
-
-#[derive(Debug, Clone)]
-pub struct ConfirmState {
-    pub action: ActionId,
-    pub arg: String,
-    pub targets: Vec<RepoInfo>,
-    pub skip_unavailable: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct BatchState {
-    pub selected: usize,
-    pub scroll: usize,
-    pub view_h: usize,
-}
+mod commit;
+mod context;
+mod diff;
+mod picker;
+mod push;
+mod settings;
+mod pages;
+pub use pages::*;
 
 #[derive(Debug)]
 pub enum AppEvent {
     Load { seq: u64, msg: LoadMessage },
     BatchProgress { done: usize, total: usize },
     BatchDone { results: Vec<BatchResult> },
-    RepoRefreshed(RepoInfo),
-    RefreshComplete { count: usize },
-    RemoteLoaded { abs_path: String, remote: String },
-    Branches { seq: u64, repo_abs: String, result: Result<Vec<crate::refs::BranchInfo>, String> },
+    RefreshComplete { seq: u64, request: u64, background: bool, repos: Vec<RepoInfo> },
+    RemoteLoaded { seq: u64, remotes: Vec<(String, String)> },
+    Branches { seq: u64, lists: Vec<BranchList> },
+    PushRefs { seq: u64, lists: Vec<Result<crate::refs::PushRefs, String>> },
     Commits { seq: u64, skip: usize, result: Result<(Vec<crate::refs::CommitInfo>, bool), String> },
     DiffLoaded { seq: u64, result: FileDiff },
     CommitDone { repo_abs: String, result: Result<String, String> },
@@ -470,23 +396,29 @@ pub struct DetailSelection {
 pub struct CommitModal {
     pub repo_abs: String,
     pub repo_path: String,
-    pub files: Vec<ChangedFile>,
+    pub files: Arc<[ChangedFile]>,
     pub message: String,
     pub cursor: usize,
     pub error: Option<String>,
     pub submitting: bool,
     pub generating: bool,
     pub gen_started: Option<Instant>,
-    pub gen_seq: u64,
+    pub gen_elapsed_secs: u64,
     pub gen_cancel: Option<Arc<AtomicBool>>,
     pub return_mode: Mode,
     pub box_rect: Rect,
     pub msg_rect: Rect,
     pub file_scroll: usize,
     pub file_view_h: usize,
+    pub file_cursor: usize,
+    pub files_focused: bool,
+    pub changes_truncated: bool,
 }
 
 pub struct App {
+    pub last_frame: crate::display::FrameStats,
+    pub diagnostics: bool,
+    pub backdrop: Option<ratatui::buffer::Buffer>,
     pub store: RepoStore,
     pub root: String,
     pub opts: DiscoverOptions,
@@ -503,8 +435,6 @@ pub struct App {
     pub diff_scroll: usize,
     pub diff_view_h: usize,
     pub diff_max_scroll: usize,
-    pub detail_files: Vec<ChangedFile>,
-    pub detail_repo_abs: Option<String>,
     pub detail_view: Option<Rect>,
     pub detail_lines: Vec<String>,
     pub detail_sel: Option<DetailSelection>,
@@ -526,7 +456,6 @@ pub struct App {
     pub help_scroll: usize,
     pub help_view_h: usize,
     pub help_max_scroll: usize,
-    pub help_wrapped: Vec<HelpLine>,
     pub result_scroll: usize,
     pub result_view_h: usize,
     pub result_max_scroll: usize,
@@ -551,34 +480,20 @@ pub struct App {
     pub hover: Option<HitId>,
     pub last_click: Option<(Instant, HitId)>,
     pub pending_remote: HashSet<String>,
-    pub pending_refresh: usize,
+    refresh_seq: u64,
+    latest_refresh: HashMap<String, u64>,
     pub refresh_toast: Option<(String, Color)>,
     pub term_size: (u16, u16),
     pub diff_seq: u64,
     pub picker_seq: u64,
+    ai_seq: u64,
     pub quit: bool,
     pub toolbar_hidden: Vec<(String, String)>,
     pub sort_button_x: u16,
     pub more_button_x: u16,
-    pub toolbar_buttons: Vec<(String, String, Rect)>,
     pub input_cursor_pos: Option<(u16, u16)>,
-    pub detail_repo_loaded_for: Option<String>,
     pub scroll_drag: Option<ScrollArea>,
-    pub batch_selected: usize,
     pub toolbar_hidden_prefix: String,
-}
-
-pub struct HelpLine {
-    pub kind: HelpLineKind,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HelpLineKind {
-    Normal,
-    Section,
-    Title,
-    Key,
 }
 
 pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
@@ -591,7 +506,7 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
                 ("g / G 或 Home / End", "跳到顶部 / 底部"),
                 ("Space 或 v", "勾选当前仓库 / 当前目录整组"),
                 ("鼠标左键点击", "移动光标；点击 [ ] 勾选；双击快速勾选"),
-                ("鼠标右键仓库/目录行", "打开上下文菜单（不改变勾选/折叠，目录行作用于其下全部仓库）"),
+                ("鼠标右键仓库/目录行", "打开上下文菜单，保持勾选和折叠状态。目录行只操作符合筛选的仓库"),
                 ("Menu / Shift+F10 / m", "键盘打开当前行上下文菜单；菜单内 ↑↓/j/k、PgUp/PgDn、g/G、Enter、Esc"),
                 ("右键详情/Diff 变更文件", "文件级菜单：查看 Diff、暂存、取消暂存、放弃改动、复制路径"),
                 ("a / u", "全选当前可见仓库 / 清空选择"),
@@ -654,7 +569,7 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
                 ("↑ / ↓ 或 k / j", "切换文件"),
                 ("PgUp / PgDn", "滚动 diff 内容"),
                 ("g / G", "滚动到顶部 / 底部"),
-                ("鼠标点击 / 滚轮 / 拖动", "点击文件切换；滚轮/拖动滚动 diff；右键文件菜单"),
+                ("鼠标点击 / 滚轮 / 拖动", "左侧滚动文件列表，右侧滚动差异正文。点击文件切换，右键打开文件菜单"),
                 ("Diff 工具栏", "← 返回、文件↑↓、上页/下页、顶部/底部，窄屏收进 [更多 ▾]"),
                 ("Space / a", "勾选当前文件 / 全选或取消全选文件（用于提交）"),
                 ("c", "打开提交弹窗，提交 Diff 中勾选的文件"),
@@ -666,23 +581,30 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
             vec![
                 (", 或工具栏 [设置]", "打开设置弹窗：AI 模型、ACP 命令、ACP 超时、并发数、默认排序字段/方向、启动仅看改动、自动获取远端"),
                 ("AI 模型", "设置中选中「AI 模型」按 Enter 或点击行，通过 ACP 获取 Agent 模型列表后选择；r 刷新，i 手动输入模型 ID"),
+                ("AI 提交提示词", "Enter 换行，Ctrl+U 清空，Ctrl+R 恢复默认，Ctrl+S 保存，Esc 放弃。自定义模板优先于历史风格。"),
                 ("ACP 命令 / 超时 / 并发", "Enter 编辑后保存；模型和 ACP 配置在下一次 AI 生成提交信息时生效，默认排序/仅改动立即应用"),
                 ("配置文件", "保存至 ~/.config/repo-git-manager/config.json（RGM_CONFIG 可覆盖路径）；RGM_ACP_COMMAND / RGM_ACP_TIMEOUT / RGM_CONCURRENCY 环境变量优先"),
                 ("设置弹窗操作", "↑↓ 选择 · Enter 编辑/切换 · Space 切换开关 · r 刷新模型列表 · Esc 关闭；支持鼠标点击、滚轮和按钮"),
+                ("显示与性能", "同步更新默认对 ≥1 KiB 的帧发送 DEC 2026。低带宽模式将连续交互限制到 30 帧/秒并关闭装饰效果。危险确认始终压暗背景。"),
+                ("F12 或设置中的渲染诊断", "查看上一帧的输出量、同步标记和应用耗时。按 Esc 或点击关闭"),
             ],
         ),
         (
             "批量操作与刷新",
             vec![
-                ("Enter", "打开批量操作菜单"),
+                ("Enter", "打开批量操作菜单，优先使用全部已勾选仓库，包括被过滤隐藏的勾选项"),
+                ("批量菜单 m", "提交目标仓库的全部改动，包括文件列表未显示或未勾选的文件"),
+                ("列表或批量菜单 P", "选择远端、本地分支、目标分支，按 i 手输目标，← 返回上一步。确认映射与仓库后按 y 推送，Esc 取消。"),
+                ("右键提交", "单个目标沿用已勾选文件，多个目标提交各仓库的全部改动"),
                 ("右键菜单 / 批量操作", "支持 Fetch/Pull/Push/Status/Log/Add/Unstage/Commit/Stash/Discard/Clean/Checkout/Branch/Reset…"),
                 ("详情勾选文件 / c", "在详情或 Diff 中勾选要提交的文件（默认全选），按 c 打开提交弹窗"),
-                ("提交弹窗", "↑↓ 选择文件，Space 勾选，a 全选，Enter 进入提交信息，Ctrl+S 提交，Ctrl+G 调用 ACP AI 生成提交信息，Esc 取消"),
+                ("提交弹窗", "Tab 切换文件/输入，↑↓ 选择文件，Space 勾选，a 全选或取消全选，Enter 返回输入或换行，Ctrl+S 提交，Ctrl+G 调用 ACP AI 生成提交信息，Esc 取消"),
                 ("AI 生成提交信息", "默认命令 opencode acp，可在设置中配置命令/模型/超时；只读权限自动允许，写/执行权限自动拒绝；生成中再按 Ctrl+G 取消"),
-                ("切换分支 / 重置提交", "c / r 弹出选择器（本地分支或最近 10 条提交，可 [加载更多]/[刷新]/[手动输入]）"),
-                ("右键菜单操作", "目录行作用于目录下全部仓库；多选时右键已勾选行作用于全部已勾选仓库"),
+                ("切换分支 c", "列出所有目标的本地分支及可切换数量。r 刷新，i 手动输入。已在该分支或缺少该分支的仓库会跳过"),
+                ("重置提交 r", "从第一个仓库读取最近 10 条提交，+ 加载更多，r 刷新，i 手动输入"),
+                ("右键菜单操作", "目录操作限于当前筛选命中的仓库，包含折叠项。右键已勾选行作用于全部已勾选仓库"),
                 ("f", "重新扫描全部仓库"),
-                ("r", "刷新当前仓库或目录下所有仓库的状态"),
+                ("r", "刷新已勾选的仓库，未勾选时刷新当前行"),
                 ("?", "打开/关闭帮助"),
                 ("q 或 Ctrl+C", "退出（也可点工具栏 [退出]）"),
                 ("结果 / 帮助视图", "顶部自适应按钮：翻页/顶部/底部/返回，窄屏收进 [更多 ▾]"),
@@ -692,14 +614,16 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
 }
 
 impl App {
-    pub fn new(root: String, opts: DiscoverOptions) -> Self {
+    pub fn new(root: String, opts: DiscoverOptions, config: Config) -> Self {
         let (tx, rx) = mpsc::channel();
-        let config = Config::load();
         let concurrency = config.effective_concurrency();
         let mut store = RepoStore::new(root.clone(), opts.clone());
         store.set_sort(config.default_sort, Some(config.default_sort_desc));
         store.dirty_only = config.default_dirty_only;
-        let mut app = App {
+        App {
+            backdrop: None,
+            last_frame: Default::default(),
+            diagnostics: false,
             store,
             root,
             opts,
@@ -722,8 +646,6 @@ impl App {
             diff_scroll: 0,
             diff_view_h: 10,
             diff_max_scroll: 0,
-            detail_files: Vec::new(),
-            detail_repo_abs: None,
             detail_view: None,
             detail_lines: Vec::new(),
             detail_sel: None,
@@ -745,7 +667,6 @@ impl App {
             help_scroll: 0,
             help_view_h: 10,
             help_max_scroll: 0,
-            help_wrapped: Vec::new(),
             result_scroll: 0,
             result_view_h: 10,
             result_max_scroll: 0,
@@ -774,24 +695,21 @@ impl App {
             hover: None,
             last_click: None,
             pending_remote: HashSet::new(),
-            pending_refresh: 0,
+            refresh_seq: 0,
+            latest_refresh: HashMap::new(),
             refresh_toast: None,
             term_size: (120, 36),
             diff_seq: 0,
             picker_seq: 0,
+            ai_seq: 0,
             quit: false,
             toolbar_hidden: Vec::new(),
             sort_button_x: 0,
             more_button_x: 0,
-            toolbar_buttons: Vec::new(),
             input_cursor_pos: None,
-            detail_repo_loaded_for: None,
             scroll_drag: None,
-            batch_selected: 0,
             toolbar_hidden_prefix: "toolbar".to_string(),
-        };
-        app.start_load(true);
-        app
+        }
     }
 
     pub fn start_load(&mut self, reset: bool) {
@@ -809,17 +727,26 @@ impl App {
         self.loading = true;
         self.load_done = 0;
         self.load_total = 0;
+        self.latest_refresh.clear();
+        self.pending_remote.clear();
+        self.refresh_toast = None;
         self.load_seq += 1;
         let seq = self.load_seq;
         self.set_status("正在扫描仓库…", theme::YELLOW);
         let root = self.root.clone();
         let opts = self.opts.clone();
         let concurrency = self.concurrency;
+        let progress_interval = Duration::from_millis(if self.config.low_bandwidth { 250 } else { 100 });
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let (ltx, lrx) = mpsc::channel();
             let _handle = spawn_load_repos(root, opts, concurrency, ltx);
+            let mut last_progress = Instant::now();
             while let Ok(msg) = lrx.recv() {
+                if matches!(msg, LoadMessage::Progress { .. }) {
+                    if last_progress.elapsed() < progress_interval { continue; }
+                    last_progress = Instant::now();
+                }
                 if tx.send(AppEvent::Load { seq, msg }).is_err() {
                     break;
                 }
@@ -844,13 +771,17 @@ impl App {
         self.rows.get(self.cursor).cloned()
     }
 
+    fn current_repo(&self) -> Option<&RepoInfo> {
+        let ListRow::Repo { index, .. } = self.rows.get(self.cursor)? else { return None };
+        self.store.repos.get(*index)
+    }
+
     pub fn rebuild_rows(&mut self) {
         let prev_key = self
             .cursor_key
             .clone()
             .or_else(|| self.rows.get(self.cursor).map(|r| r.key().to_string()));
-        let prev_row = self.rows.get(self.cursor).cloned();
-        self.rows = self.store.build_rows();
+        let old_rows = std::mem::replace(&mut self.rows, self.store.build_rows());
         if self.rows.is_empty() {
             self.cursor = 0;
             self.cursor_key = None;
@@ -865,7 +796,7 @@ impl App {
             }
         }
         if new_cursor.is_none() {
-            if let Some(prev) = &prev_row {
+            if let Some(prev) = old_rows.get(self.cursor) {
                 if let Some(key) = self.store.fallback_key(prev, &self.rows) {
                     new_cursor = self.rows.iter().position(|r| r.key() == key);
                 }
@@ -928,8 +859,8 @@ impl App {
         let Some(row) = self.current_row() else { return };
         match row {
             ListRow::Dir { dir, .. } => self.toggle_collapse_dir(&dir),
-            ListRow::Repo { repo, .. } => {
-                if let Some(parent) = RepoStore::parent_dir_of_path(&repo.path) {
+            ListRow::Repo { path, .. } => {
+                if let Some(parent) = RepoStore::parent_dir_of_path(&path) {
                     self.toggle_collapse_dir(&parent);
                 }
             }
@@ -941,13 +872,13 @@ impl App {
         match &row {
             ListRow::Dir { dir, collapsed, .. } => {
                 if !*collapsed {
-                    self.toggle_collapse_dir(&dir.clone());
+                    self.toggle_collapse_dir(dir);
                 } else if let Some(parent) = RepoStore::parent_dir_of_path(dir) {
                     self.move_to_dir(&parent);
                 }
             }
-            ListRow::Repo { repo, .. } => {
-                if let Some(parent) = RepoStore::parent_dir_of_path(&repo.path) {
+            ListRow::Repo { path, .. } => {
+                if let Some(parent) = RepoStore::parent_dir_of_path(path) {
                     self.move_to_dir(&parent);
                 }
             }
@@ -983,11 +914,11 @@ impl App {
     fn toggle_selection_current(&mut self) {
         let Some(row) = self.current_row() else { return };
         match row {
-            ListRow::Repo { repo, .. } => {
-                self.store.toggle_select(&repo.abs_path);
+            ListRow::Repo { index, .. } => {
+                self.store.toggle_select(index);
             }
             ListRow::Dir { repos, .. } => {
-                self.store.toggle_group(&repos);
+                self.store.toggle_indices(&repos);
             }
         }
         self.rebuild_rows();
@@ -1047,7 +978,7 @@ impl App {
     }
 
     pub fn toolbar_buttons_list(&self) -> Vec<(String, String, bool, bool)> {
-        let mut list = vec![
+        vec![
             ("filter".to_string(), "过滤 /".to_string(), false, false),
             (
                 "sort".to_string(),
@@ -1091,9 +1022,7 @@ impl App {
             ("batch".to_string(), "批量 Enter".to_string(), false, false),
             ("settings".to_string(), "设置 ,".to_string(), false, false),
             ("help".to_string(), "帮助 ?".to_string(), false, false),
-        ];
-        list.retain(|_| true);
-        list
+        ]
     }
 
     pub fn dispatch_toolbar(&mut self, key: &str) {
@@ -1123,251 +1052,6 @@ impl App {
             "sort_dir" => self.toggle_sort_dir(),
             _ => {}
         }
-    }
-
-    // ---------- 设置 ----------
-
-    pub fn open_settings(&mut self) {
-        if self.busy {
-            return;
-        }
-        self.mode = Mode::Settings;
-        self.input = None;
-        self.menu = None;
-        self.picker = None;
-        self.hover = None;
-        self.toast = None;
-        self.settings.selected = 0;
-        self.settings.scroll = 0;
-        self.clear_detail_selection();
-    }
-
-    fn close_settings(&mut self) {
-        self.mode = Mode::List;
-        self.hover = None;
-        self.maybe_load_cursor_remote();
-    }
-
-    pub fn setting_value(&self, field: SettingField) -> String {
-        match field {
-            SettingField::AcpCommand => self.config.acp_command.clone(),
-            SettingField::AcpTimeout => self.config.acp_timeout.to_string(),
-            SettingField::AcpModel => {
-                if self.config.acp_model.trim().is_empty() {
-                    "Agent 默认".to_string()
-                } else {
-                    self.config.acp_model.clone()
-                }
-            }
-            SettingField::Concurrency => self.config.concurrency.to_string(),
-            SettingField::DefaultSort => self.config.default_sort.label().to_string(),
-            SettingField::DefaultSortDesc => {
-                if self.config.default_sort_desc {
-                    "降序 ↓".to_string()
-                } else {
-                    "升序 ↑".to_string()
-                }
-            }
-            SettingField::DefaultDirtyOnly => {
-                if self.config.default_dirty_only { "开".to_string() } else { "关".to_string() }
-            }
-            SettingField::AutoRemote => {
-                if self.config.auto_remote { "开".to_string() } else { "关".to_string() }
-            }
-        }
-    }
-
-    pub fn setting_hint(&self, field: SettingField) -> String {
-        let env_override = match field {
-            SettingField::AcpCommand => std::env::var("RGM_ACP_COMMAND").ok().filter(|s| !s.trim().is_empty()).map(|_| "RGM_ACP_COMMAND"),
-            SettingField::AcpTimeout => std::env::var("RGM_ACP_TIMEOUT").ok().filter(|s| !s.trim().is_empty()).map(|_| "RGM_ACP_TIMEOUT"),
-            SettingField::Concurrency => std::env::var("RGM_CONCURRENCY").ok().filter(|s| !s.trim().is_empty()).map(|_| "RGM_CONCURRENCY"),
-            _ => None,
-        };
-        let base = match field {
-            SettingField::AcpModel => "Enter 获取并选择模型",
-            SettingField::DefaultSort => "Enter 切换字段",
-            SettingField::DefaultSortDesc => "Enter 切换方向",
-            SettingField::DefaultDirtyOnly | SettingField::AutoRemote => "Enter 切换开关",
-            _ => "Enter 编辑",
-        };
-        match env_override {
-            Some(var) => format!("{} · 环境变量 {} 覆盖", base, var),
-            None => base.to_string(),
-        }
-    }
-
-    fn open_setting_input(&mut self, field: SettingField) {
-        let value = match field {
-            SettingField::AcpCommand => self.config.acp_command.clone(),
-            SettingField::AcpTimeout => self.config.acp_timeout.to_string(),
-            SettingField::AcpModel => self.config.acp_model.clone(),
-            SettingField::Concurrency => self.config.concurrency.to_string(),
-            _ => String::new(),
-        };
-        let placeholder = match field {
-            SettingField::AcpCommand => "如 opencode acp 或 my-agent --acp",
-            SettingField::AcpTimeout => "5 - 600，默认 90",
-            SettingField::AcpModel => "留空使用 Agent 默认，或输入模型 ID",
-            SettingField::Concurrency => "1 - 32，默认 8",
-            _ => "",
-        };
-        self.input = Some(InputState {
-            purpose: InputPurpose::SettingText { field },
-            label: field.label().to_string(),
-            placeholder: placeholder.to_string(),
-            value: value.clone(),
-            cursor: value.chars().count(),
-            error: None,
-            validate: None,
-        });
-        self.toast = None;
-        self.hover = None;
-    }
-
-    fn persist_config(&mut self, msg: &str) {
-        match self.config.save() {
-            Ok(()) => self.show_toast(msg, theme::GREEN),
-            Err(e) => self.show_toast(&format!("保存设置失败：{}", e), theme::RED),
-        }
-    }
-
-    fn activate_setting_row(&mut self) {
-        let Some(&field) = SettingField::ALL.get(self.settings.selected) else {
-            return;
-        };
-        match field {
-            SettingField::AcpModel => self.open_model_picker(),
-            SettingField::DefaultSort => {
-                let idx = SortField::ALL
-                    .iter()
-                    .position(|f| *f == self.config.default_sort)
-                    .unwrap_or(0);
-                let next = SortField::ALL[(idx + 1) % SortField::ALL.len()];
-                self.config.default_sort = next;
-                self.store.set_sort(next, Some(self.config.default_sort_desc));
-                self.rebuild_rows();
-                self.persist_config(&format!("默认排序：{}", next.label()));
-            }
-            SettingField::DefaultSortDesc => {
-                self.config.default_sort_desc = !self.config.default_sort_desc;
-                self.store.set_sort(self.store.sort.field, Some(self.config.default_sort_desc));
-                self.rebuild_rows();
-                let msg = format!(
-                    "默认排序方向：{}",
-                    if self.config.default_sort_desc { "降序 ↓" } else { "升序 ↑" }
-                );
-                self.persist_config(&msg);
-            }
-            SettingField::DefaultDirtyOnly => {
-                self.config.default_dirty_only = !self.config.default_dirty_only;
-                self.store.dirty_only = self.config.default_dirty_only;
-                self.rebuild_rows();
-                let msg = format!(
-                    "启动仅看改动：{}",
-                    if self.config.default_dirty_only { "开" } else { "关" }
-                );
-                self.persist_config(&msg);
-            }
-            SettingField::AutoRemote => {
-                self.config.auto_remote = !self.config.auto_remote;
-                let msg = format!(
-                    "自动获取远端：{}",
-                    if self.config.auto_remote { "开" } else { "关" }
-                );
-                self.persist_config(&msg);
-            }
-            _ => self.open_setting_input(field),
-        }
-    }
-
-    fn settings_move(&mut self, delta: isize) {
-        let len = SettingField::ALL.len() as isize;
-        let next = (self.settings.selected as isize + delta).clamp(0, len - 1) as usize;
-        self.settings.selected = next;
-        self.ensure_settings_visible();
-    }
-
-    fn settings_edge(&mut self, last: bool) {
-        self.settings.selected = if last {
-            SettingField::ALL.len().saturating_sub(1)
-        } else {
-            0
-        };
-        self.ensure_settings_visible();
-    }
-
-    fn ensure_settings_visible(&mut self) {
-        let h = self.settings.view_h.max(1);
-        if self.settings.selected < self.settings.scroll {
-            self.settings.scroll = self.settings.selected;
-        } else if self.settings.selected >= self.settings.scroll + h {
-            self.settings.scroll = self.settings.selected + 1 - h;
-        }
-        let max_scroll = SettingField::ALL.len().saturating_sub(h);
-        if self.settings.scroll > max_scroll {
-            self.settings.scroll = max_scroll;
-        }
-        self.settings.max_scroll = max_scroll;
-    }
-
-    fn handle_settings_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.close_settings(),
-            KeyCode::Up | KeyCode::Char('k') => self.settings_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.settings_move(1),
-            KeyCode::PageUp => self.settings_move(-5),
-            KeyCode::PageDown => self.settings_move(5),
-            KeyCode::Home | KeyCode::Char('g') => self.settings_edge(false),
-            KeyCode::End | KeyCode::Char('G') => self.settings_edge(true),
-            KeyCode::Enter | KeyCode::Char('\n') | KeyCode::Char(' ') => {
-                self.activate_setting_row();
-            }
-            KeyCode::Char('r') => self.open_model_picker(),
-            _ => {}
-        }
-    }
-
-    fn open_model_picker(&mut self) {
-        self.picker_seq += 1;
-        let seq = self.picker_seq;
-        self.picker = Some(PickerState {
-            kind: PickerKind::Model,
-            title: "选择 AI 模型".to_string(),
-            summary: "正在连接 Agent 获取模型列表…".to_string(),
-            items: Vec::new(),
-            selected: 0,
-            scroll: 0,
-            loading: true,
-            loading_more: false,
-            error: None,
-            empty_text: "正在连接 Agent…".to_string(),
-            has_more: false,
-            action: ActionId::Status,
-            targets: Vec::new(),
-            primary_path: self.root.clone(),
-            origin_batch: false,
-            skip_unavailable: false,
-            seq,
-            buttons: vec![
-                PickerButton { id: "refresh".into(), label: "刷新 r".into(), danger: false },
-                PickerButton { id: "manual".into(), label: "手动输入 i".into(), danger: false },
-                PickerButton { id: "cancel".into(), label: "取消 Esc".into(), danger: true },
-            ],
-            box_rect: Rect::default(),
-            list_height: 10,
-            scroll_max: 0,
-        });
-        self.mode = Mode::Settings;
-        self.hover = None;
-        let tx = self.tx.clone();
-        let command = self.config.effective_acp_command();
-        let timeout = self.config.effective_acp_timeout();
-        let cwd = PathBuf::from(&self.root);
-        std::thread::spawn(move || {
-            let result = acp::fetch_models(&cwd, &command, timeout);
-            let _ = tx.send(AppEvent::Models { seq, result });
-        });
     }
 
     fn open_filter_input(&mut self) {
@@ -1422,7 +1106,6 @@ impl App {
         self.store.dir_scope = None;
         self.store.dirty_only = false;
         self.store.selection.clear();
-        self.store.pending_remote.clear();
         self.pending_remote.clear();
         self.mode = Mode::List;
         self.menu = None;
@@ -1432,9 +1115,6 @@ impl App {
         self.confirm = None;
         self.batch.selected = 0;
         self.batch.scroll = 0;
-        self.detail_files.clear();
-        self.detail_repo_abs = None;
-        self.detail_repo_loaded_for = None;
         self.clear_detail_selection();
         self.hover = None;
         self.toast = None;
@@ -1473,14 +1153,17 @@ impl App {
     }
 
     fn submit_input(&mut self) {
+        if matches!(self.input.as_ref().map(|i| &i.purpose), Some(InputPurpose::PushTarget(_))) {
+            return self.submit_push_target();
+        }
         let Some(input) = self.input.clone() else { return };
         match &input.purpose {
+            InputPurpose::PushTarget(_) => unreachable!(),
             InputPurpose::OpenRoot => {
                 let raw = input.value.trim().to_string();
                 match resolve_dir_input(&self.root, &raw) {
                     Err(e) => {
                         self.set_input_error(&format!("{}（Esc 取消）", e));
-                        return;
                     }
                     Ok(path) => {
                         let new_root = path.to_string_lossy().into_owned();
@@ -1569,6 +1252,14 @@ impl App {
                     SettingField::AcpModel => {
                         self.config.acp_model = raw;
                     }
+                    SettingField::CommitPrompt => {
+                        let mut cfg = self.config.clone();
+                        cfg.commit_prompt = if raw == acp::DEFAULT_PROMPT { String::new() } else { raw };
+                        if let Err(e) = cfg.save() { return self.set_input_error(&e); }
+                        self.config = cfg;
+                        self.input = None;
+                        return self.show_toast("AI 提交提示词已保存", theme::GREEN);
+                    }
                     SettingField::Concurrency => {
                         let Ok(n) = raw.parse::<usize>() else {
                             self.set_input_error("请输入 1 - 32 之间的整数（Esc 取消）");
@@ -1599,9 +1290,8 @@ impl App {
     fn cancel_input(&mut self) {
         let Some(input) = self.input.take() else { return };
         match input.purpose {
-            InputPurpose::OpenRoot => {
-                self.show_toast("已取消", theme::MUTED);
-            }
+            InputPurpose::PushTarget(picker) => self.picker = Some(*picker),
+            InputPurpose::OpenRoot | InputPurpose::SettingText { .. } => {}
             InputPurpose::Filter => {
                 self.store.set_filter("");
                 self.rebuild_rows();
@@ -1609,10 +1299,6 @@ impl App {
             }
             InputPurpose::Prompt { return_mode, .. } => {
                 self.mode = return_mode;
-                self.show_toast("已取消", theme::MUTED);
-            }
-            InputPurpose::SettingText { .. } => {
-                self.show_toast("已取消", theme::MUTED);
             }
         }
     }
@@ -1664,8 +1350,6 @@ impl App {
             box_rect: Rect::default(),
             visible_rows: 8,
             ctx: None,
-            pointer_x: x,
-            pointer_y: 2,
         });
     }
 
@@ -1700,6 +1384,9 @@ impl App {
             })
             .collect();
         let x = self.more_button_x;
+        let y = self.hit_regions.iter().find(|r| r.rect.x == x && matches!(r.id,
+            HitId::HelpBtn("more") | HitId::ResultBtn("more") | HitId::DiffBtn("more")))
+            .map_or(2, |r| r.rect.bottom());
         self.menu = Some(MenuState {
             kind: MenuKind::Overflow,
             title: title.to_string(),
@@ -1708,12 +1395,10 @@ impl App {
             selected: 0,
             scroll: 0,
             x,
-            y: 2,
+            y,
             box_rect: Rect::default(),
             visible_rows: 8,
             ctx: None,
-            pointer_x: x,
-            pointer_y: 2,
         });
     }
 
@@ -1769,16 +1454,8 @@ impl App {
         if !entry.enabled || !matches!(entry.kind, EntryKind::Item) {
             return;
         }
-        let action = entry.action.clone();
-        let kind = menu.kind;
-        let ctx = menu.ctx.clone();
-        if kind == MenuKind::Context {
-            // 右键菜单执行后关闭
-            self.menu = None;
-        } else {
-            self.menu = None;
-        }
-        self.execute_menu_action(action, ctx);
+        let ctx = self.menu.take().and_then(|m| m.ctx);
+        self.execute_menu_action(entry.action, ctx);
     }
 
     fn execute_menu_action(&mut self, action: MenuAction, ctx: Option<ContextTarget>) {
@@ -1821,7 +1498,11 @@ impl App {
             }
             MenuAction::ContextGit(action_id) => {
                 if let Some(ctx) = ctx {
-                    let targets = ctx.targets();
+                    let targets = ctx.into_targets();
+                    if action_id == ActionId::Commit && targets.len() == 1 {
+                        self.open_commit_modal_for(&targets[0], Mode::List);
+                        return;
+                    }
                     self.execute_action_flow(action_id, targets, true);
                 }
             }
@@ -1852,7 +1533,7 @@ impl App {
             }
             MenuAction::ContextRefresh => {
                 if let Some(ctx) = ctx {
-                    self.refresh_targets(ctx.targets());
+                    self.refresh_targets(ctx.into_targets());
                 }
             }
             MenuAction::ContextCopyRel => {
@@ -1887,7 +1568,7 @@ impl App {
             }
             MenuAction::ContextCopyRemote => {
                 if let Some(ctx) = ctx {
-                    let targets = ctx.targets();
+                    let targets = ctx.into_targets();
                     let urls: Vec<String> = targets
                         .iter()
                         .filter_map(|r| {
@@ -1914,26 +1595,11 @@ impl App {
                 self.rebuild_rows();
                 self.show_toast(&format!("仅看目录：{}", dir), theme::ACCENT);
             }
-            MenuAction::DirSelect { dir, select } => {
-                let repos: Vec<RepoInfo> = self
-                    .store
-                    .repos
-                    .iter()
-                    .filter(|r| r.path == dir || r.path.starts_with(&format!("{}/", dir)))
-                    .cloned()
-                    .collect();
-                for repo in repos {
-                    if select {
-                        self.store.selection.insert(repo.abs_path);
-                    } else {
-                        self.store.selection.remove(&repo.abs_path);
-                    }
-                }
+            MenuAction::DirSelect => {
+                let Some(ContextTarget::Dir { repos, .. }) = ctx else { return };
+                self.store.toggle_group(&repos);
                 self.rebuild_rows();
-                self.set_status(
-                    if select { "已全选目录下仓库" } else { "已取消选择目录" },
-                    theme::ACCENT,
-                );
+                self.set_status(&format!("已勾选 {} 个仓库", self.store.selection.len()), theme::ACCENT);
             }
             MenuAction::DirCopy { dir, abs } => {
                 let text = if abs {
@@ -1945,14 +1611,12 @@ impl App {
             }
             MenuAction::FileOpenDiff => {
                 if let Some(ContextTarget::File {
-                    repo_path,
                     repo_abs,
                     file,
                     from_diff,
                     ..
                 }) = ctx
                 {
-                    let _ = repo_path;
                     if from_diff && self.mode == Mode::Diff {
                         self.select_diff_file_by_path(&file.path);
                     } else {
@@ -1967,9 +1631,9 @@ impl App {
                 {
                     let Some(def) = find_action(action_id) else { return };
                     if def.destructive {
-                        self.open_confirm(action_id, file.path.clone(), vec![repo], false);
+                        self.open_confirm(action_id, file.path.clone(), vec![*repo], false);
                     } else {
-                        self.execute_batch(action_id, &file.path, vec![repo], false);
+                        self.execute_batch(action_id, &file.path, vec![*repo], false);
                     }
                 }
             }
@@ -2020,72 +1684,15 @@ impl App {
     }
 
     pub fn detail_selection_range(&self) -> Option<(usize, usize, usize, usize)> {
-        let sel = self.detail_sel?;
-        let mut a = (sel.anchor_line, sel.anchor_col);
-        let mut b = (sel.focus_line, sel.focus_col);
-        if a > b {
-            std::mem::swap(&mut a, &mut b);
-        }
-        if a == b {
-            return None;
-        }
-        Some((a.0, a.1, b.0, b.1))
+        sel_range(self.detail_sel)
     }
 
     pub fn detail_selected_cols(&self, line_idx: usize, width: usize) -> Option<(usize, usize)> {
-        let (sl, sc, el, ec) = self.detail_selection_range()?;
-        if line_idx < sl || line_idx > el || width == 0 {
-            return None;
-        }
-        let start = if line_idx == sl { sc } else { 0 };
-        let end = if line_idx == el { ec + 1 } else { width };
-        let start = start.min(width);
-        let end = end.min(width);
-        if start < end {
-            Some((start, end))
-        } else {
-            None
-        }
+        sel_cols_from(self.detail_sel, line_idx, width)
     }
 
     pub fn detail_selected_text(&self) -> Option<String> {
-        let (sl, sc, el, ec) = self.detail_selection_range()?;
-        if self.detail_lines.is_empty() {
-            return None;
-        }
-        let last = el.min(self.detail_lines.len() - 1);
-        if sl > last {
-            return None;
-        }
-        let mut out: Vec<String> = Vec::new();
-        for i in sl..=last {
-            let line = &self.detail_lines[i];
-            let start = if i == sl { sc } else { 0 };
-            let end = if i == el { ec + 1 } else { usize::MAX };
-            let mut col = 0usize;
-            let mut piece = String::new();
-            for ch in line.chars() {
-                let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-                if w == 0 {
-                    if col > start && col <= end {
-                        piece.push(ch);
-                    }
-                } else if col + w > start && col < end {
-                    piece.push(ch);
-                }
-                col += w;
-                if col >= end {
-                    break;
-                }
-            }
-            out.push(piece.trim_end().to_string());
-        }
-        let text = out.join("\n");
-        if text.is_empty() {
-            None
-        } else {
-            Some(text)
-        }
+        sel_text(&self.detail_lines, self.detail_sel)
     }
 
     pub fn detail_all_text(&self) -> String {
@@ -2192,8 +1799,6 @@ impl App {
             box_rect: Rect::default(),
             visible_rows: 8,
             ctx: None,
-            pointer_x: x,
-            pointer_y: y,
         });
         self.hover = None;
     }
@@ -2259,11 +1864,7 @@ impl App {
         if self.detail_selection_range().is_none() {
             self.detail_sel = None;
             if let Some(HitId::DetailFile(idx)) = pending {
-                if let Some(ListRow::Repo { repo, .. }) = self.current_row() {
-                    if let Some(file) = repo.changes.get(idx) {
-                        self.enter_diff_for(&repo.abs_path, Some(&file.path));
-                    }
-                }
+                self.open_detail_diff(idx);
             }
         }
     }
@@ -2274,6 +1875,7 @@ impl App {
             return;
         }
         self.mode = Mode::Batch;
+        self.toast = None;
         self.batch.selected = 0;
         self.batch.scroll = 0;
         self.hover = None;
@@ -2281,6 +1883,7 @@ impl App {
 
     fn open_help(&mut self) {
         self.mode = Mode::Help;
+        self.toast = None;
         self.help_scroll = 0;
         self.help_view_h = 10;
         self.help_sel = None;
@@ -2290,25 +1893,32 @@ impl App {
 
     fn open_confirm(&mut self, action: ActionId, arg: String, targets: Vec<RepoInfo>, skip_unavailable: bool) {
         self.confirm = Some(ConfirmState {
+            prechecked: Vec::new(),
+            origin: self.mode,
+            scroll: 0,
+            max_scroll: 0,
+            view_h: 1,
             action,
             arg,
             targets,
             skip_unavailable,
         });
         self.mode = Mode::Confirm;
+        self.toast = None;
         self.hover = None;
     }
 
     fn confirm_yes(&mut self) {
         let Some(confirm) = self.confirm.take() else { return };
         self.mode = Mode::List;
-        self.execute_batch(confirm.action, &confirm.arg, confirm.targets, confirm.skip_unavailable);
+        self.start_batch(confirm.action, &confirm.arg, confirm.targets, confirm.skip_unavailable, confirm.prechecked);
     }
 
     fn confirm_no(&mut self) {
-        self.confirm = None;
-        self.mode = Mode::List;
-        self.show_toast("已取消", theme::MUTED);
+        if let Some(confirm) = self.confirm.take() {
+            self.mode = confirm.origin;
+            self.hover = None;
+        }
     }
 
     fn execute_action_flow(&mut self, action_id: ActionId, targets: Vec<RepoInfo>, skip_unavailable: bool) {
@@ -2317,6 +1927,7 @@ impl App {
             return;
         }
         match action_id {
+            ActionId::Push => self.open_picker(PickerKind::Push, action_id, targets, true),
             ActionId::Checkout => self.open_picker(PickerKind::Branch, action_id, targets, skip_unavailable),
             ActionId::ResetHard => self.open_picker(PickerKind::Commit, action_id, targets, skip_unavailable),
             ActionId::Commit | ActionId::Branch => {
@@ -2331,7 +1942,7 @@ impl App {
     }
 
     fn trigger_batch_action(&mut self, def: ActionDef) {
-        let targets = self.store.targets_for(self.current_row().as_ref());
+        let targets = self.store.targets_for(self.rows.get(self.cursor));
         if targets.is_empty() {
             self.show_toast("没有可操作的仓库", theme::MUTED);
             return;
@@ -2351,6 +1962,10 @@ impl App {
     }
 
     fn execute_batch(&mut self, action_id: ActionId, arg: &str, targets: Vec<RepoInfo>, skip_unavailable: bool) {
+        self.start_batch(action_id, arg, targets, skip_unavailable, Vec::new());
+    }
+
+    fn start_batch(&mut self, action_id: ActionId, arg: &str, targets: Vec<RepoInfo>, skip_unavailable: bool, prechecked: Vec<Option<String>>) {
         let Some(def) = find_action(action_id) else { return };
         let total = targets.len();
         if total == 0 {
@@ -2365,12 +1980,12 @@ impl App {
             action: action_id,
             title: title.clone(),
             results: Vec::new(),
+            counts: (0, 0, 0),
+            width: 0,
+            wrapped: Vec::new(),
             total,
             done: 0,
             executing: true,
-            scroll: 0,
-            view_h: 10,
-            max_scroll: 0,
         });
         self.mode = Mode::Result;
         self.busy = true;
@@ -2384,13 +1999,6 @@ impl App {
         let tx = self.tx.clone();
         let arg_owned = arg.to_string();
         std::thread::spawn(move || {
-            let skip_fn = |repo: &RepoInfo| -> Option<String> {
-                if skip_unavailable {
-                    unavailable_reason(action_id, repo)
-                } else {
-                    None
-                }
-            };
             let progress_tx = tx.clone();
             let progress = move |done: usize, total: usize| {
                 let _ = progress_tx.send(AppEvent::BatchProgress { done, total });
@@ -2399,7 +2007,8 @@ impl App {
                 &targets,
                 &def,
                 &arg_owned,
-                if skip_unavailable { Some(&skip_fn) } else { None },
+                skip_unavailable,
+                &prechecked,
                 Some(&progress),
             );
             let _ = tx.send(AppEvent::BatchDone { results });
@@ -2412,17 +2021,20 @@ impl App {
         }
         let root = self.root.clone();
         let tx = self.tx.clone();
-        let count = targets.len();
-        self.pending_refresh += 1;
-        if let Some(t) = toast {
-            self.refresh_toast = Some(t);
+        let concurrency = self.concurrency;
+        let seq = self.load_seq;
+        self.refresh_seq += 1;
+        let request = self.refresh_seq;
+        for repo in &targets {
+            self.latest_refresh.insert(repo.abs_path.clone(), request);
+        }
+        let background = toast.is_none();
+        if toast.is_some() {
+            self.refresh_toast = toast;
         }
         std::thread::spawn(move || {
-            for repo in targets {
-                let fresh = read_repo_status(&root, &repo.abs_path);
-                let _ = tx.send(AppEvent::RepoRefreshed(fresh));
-            }
-            let _ = tx.send(AppEvent::RefreshComplete { count });
+            let repos = map_pool(&targets, concurrency, |repo, _| read_repo_status(&root, &repo.abs_path));
+            let _ = tx.send(AppEvent::RefreshComplete { seq, request, background, repos });
         });
     }
 
@@ -2440,917 +2052,8 @@ impl App {
     }
 
     fn refresh_current_row(&mut self) {
-        let targets = self.store.targets_for(self.current_row().as_ref());
+        let targets = self.store.targets_for(self.rows.get(self.cursor));
         self.refresh_targets(targets);
-    }
-
-    // ---------- 右键菜单 ----------
-
-    fn open_repo_context(&mut self, row_idx: usize, x: u16, y: u16) {
-        let Some(ListRow::Repo { repo, .. }) = self.rows.get(row_idx).cloned() else { return };
-        let targets = if self.store.selection.len() > 1
-            && self.store.selection.contains(&repo.abs_path)
-        {
-            self.store
-                .repos
-                .iter()
-                .filter(|r| self.store.selection.contains(&r.abs_path))
-                .cloned()
-                .collect::<Vec<_>>()
-        } else {
-            vec![repo.clone()]
-        };
-        self.ensure_remotes_for(&targets);
-        let summary = if targets.len() > 1 {
-            format!("已勾选 {} 个仓库", targets.len())
-        } else {
-            format!("目标：{}", repo.path)
-        };
-        let ctx = ContextTarget::Repo {
-            targets: targets.clone(),
-            summary: summary.clone(),
-            single: targets.len() == 1,
-        };
-        let entries = self.build_repo_context_entries(&targets);
-        self.open_context_menu(ctx, entries, "仓库操作", x, y);
-    }
-
-    fn open_dir_context(&mut self, row_idx: usize, x: u16, y: u16) {
-        let Some(ListRow::Dir {
-            dir, repos, label, ..
-        }) = self.rows.get(row_idx).cloned()
-        else {
-            return;
-        };
-        let _ = label;
-        self.ensure_remotes_for(&repos);
-        let dirty = repos.iter().filter(|r| r.is_dirty_or_error()).count();
-        let summary = format!("目录 {}（{} 个仓库，{} 个有改动）", dir, repos.len(), dirty);
-        let ctx = ContextTarget::Dir {
-            dir: dir.clone(),
-            repos: repos.clone(),
-            summary: summary.clone(),
-        };
-        let entries = self.build_dir_context_entries(&dir, &repos);
-        self.open_context_menu(ctx, entries, "目录操作", x, y);
-    }
-
-    fn open_file_context(
-        &mut self,
-        repo: RepoInfo,
-        file: ChangedFile,
-        from_diff: bool,
-        x: u16,
-        y: u16,
-    ) {
-        let display_path = if repo.path == "." {
-            file.path.clone()
-        } else {
-            format!("{}/{}", repo.path, file.path)
-        };
-        let ctx = ContextTarget::File {
-            repo_path: repo.path.clone(),
-            repo_abs: repo.abs_path.clone(),
-            repo: repo.clone(),
-            file: file.clone(),
-            display_path: display_path.clone(),
-            from_diff,
-        };
-        let entries = self.build_file_context_entries(&file);
-        self.open_context_menu(ctx, entries, "文件操作", x, y);
-    }
-
-    fn open_context_menu(
-        &mut self,
-        ctx: ContextTarget,
-        entries: Vec<MenuEntry>,
-        title: &str,
-        x: u16,
-        y: u16,
-    ) {
-        let summary = ctx.summary();
-        let selected = entries
-            .iter()
-            .position(|e| e.is_selectable())
-            .unwrap_or(0);
-        self.menu = Some(MenuState {
-            kind: MenuKind::Context,
-            title: title.to_string(),
-            summary,
-            entries,
-            selected,
-            scroll: 0,
-            x,
-            y,
-            box_rect: Rect::default(),
-            visible_rows: 12,
-            ctx: Some(ctx),
-            pointer_x: x,
-            pointer_y: y,
-        });
-        self.hover = None;
-    }
-
-    fn ensure_remotes_for(&mut self, targets: &[RepoInfo]) {
-        for repo in targets {
-            if repo.remote_loaded || self.pending_remote.contains(&repo.abs_path) {
-                continue;
-            }
-            self.pending_remote.insert(repo.abs_path.clone());
-            let abs = repo.abs_path.clone();
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let remote = load_remote_for(&abs);
-                let _ = tx.send(AppEvent::RemoteLoaded {
-                    abs_path: abs,
-                    remote,
-                });
-            });
-        }
-    }
-
-    fn action_availability(&self, action: ActionId, targets: &[RepoInfo]) -> (bool, String, String) {
-        let mut applicable = 0usize;
-        let mut reasons: Vec<String> = Vec::new();
-        for repo in targets {
-            match unavailable_reason(action, repo) {
-                None => applicable += 1,
-                Some(r) => {
-                    if !reasons.contains(&r) {
-                        reasons.push(r);
-                    }
-                }
-            }
-        }
-        if applicable == 0 {
-            let reason = if reasons.len() == 1 {
-                reasons[0].clone()
-            } else if reasons.len() > 1 {
-                let first: Vec<String> = reasons.iter().take(2).cloned().collect();
-                format!("无适用仓库（{}）", first.join("/"))
-            } else {
-                "不可用".to_string()
-            };
-            return (false, reason, String::new());
-        }
-        let hint = if applicable < targets.len() {
-            format!("{}/{}", applicable, targets.len())
-        } else {
-            String::new()
-        };
-        (true, String::new(), hint)
-    }
-
-    fn git_context_entries(&self, targets: &[RepoInfo]) -> Vec<MenuEntry> {
-        let mut entries = Vec::new();
-        let groups: [(&str, &[ActionId]); 3] = [
-            (
-                "同步",
-                &[
-                    ActionId::Fetch,
-                    ActionId::Pull,
-                    ActionId::Push,
-                    ActionId::Status,
-                    ActionId::Log,
-                ],
-            ),
-            (
-                "工作区",
-                &[
-                    ActionId::AddAll,
-                    ActionId::UnstageAll,
-                    ActionId::Commit,
-                    ActionId::Stash,
-                    ActionId::StashPop,
-                    ActionId::Discard,
-                    ActionId::Clean,
-                ],
-            ),
-            (
-                "分支与重置",
-                &[
-                    ActionId::Checkout,
-                    ActionId::Branch,
-                    ActionId::ResetHard,
-                ],
-            ),
-        ];
-        for (group, ids) in groups {
-            entries.push(MenuEntry::header(group));
-            for id in ids {
-                let Some(def) = find_action(*id) else { continue };
-                let (enabled, reason, hint) = self.action_availability(*id, targets);
-                let label = match id {
-                    ActionId::Fetch => "获取 Fetch".to_string(),
-                    ActionId::Pull => "拉取 Pull".to_string(),
-                    ActionId::Push => "推送 Push".to_string(),
-                    ActionId::Status => "查看状态 Status".to_string(),
-                    ActionId::Log => "查看最近提交 Log".to_string(),
-                    ActionId::AddAll => "暂存全部 Add -A".to_string(),
-                    ActionId::UnstageAll => "取消暂存 Unstage".to_string(),
-                    ActionId::Commit => "提交… Commit".to_string(),
-                    ActionId::Stash => "贮藏 Stash push -u".to_string(),
-                    ActionId::StashPop => "弹出贮藏 Stash pop".to_string(),
-                    ActionId::Discard => "放弃未暂存改动…".to_string(),
-                    ActionId::Clean => "清理未跟踪文件…".to_string(),
-                    ActionId::Checkout => "切换分支…".to_string(),
-                    ActionId::Branch => "新建并切换分支…".to_string(),
-                    ActionId::ResetHard => "重置到指定提交…".to_string(),
-                    _ => def.title.to_string(),
-                };
-                entries.push(MenuEntry::item(
-                    &label,
-                    if enabled { &hint } else { &reason },
-                    MenuAction::ContextGit(*id),
-                    enabled,
-                    def.destructive,
-                    false,
-                ));
-            }
-        }
-        entries
-    }
-
-    fn build_repo_context_entries(&self, targets: &[RepoInfo]) -> Vec<MenuEntry> {
-        let mut entries = Vec::new();
-        entries.push(MenuEntry::header("常用"));
-        let any_changes = targets.iter().any(|r| !r.changes.is_empty());
-        entries.push(MenuEntry::item(
-            "查看 Diff",
-            if any_changes { "" } else { "无改动" },
-            MenuAction::ContextOpenDiff,
-            any_changes,
-            false,
-            false,
-        ));
-        let refresh_label = if targets.len() > 1 {
-            format!("刷新状态（{} 个仓库）", targets.len())
-        } else {
-            "刷新状态".to_string()
-        };
-        entries.push(MenuEntry::item(
-            &refresh_label,
-            "r",
-            MenuAction::ContextRefresh,
-            true,
-            false,
-            false,
-        ));
-        entries.push(MenuEntry::item(
-            "复制相对路径",
-            "",
-            MenuAction::ContextCopyRel,
-            true,
-            false,
-            false,
-        ));
-        entries.push(MenuEntry::item(
-            "复制绝对路径",
-            "",
-            MenuAction::ContextCopyAbs,
-            true,
-            false,
-            false,
-        ));
-        let remote_applicable = targets
-            .iter()
-            .filter(|r| !r.remote_loaded || crate::actions::has_remote(r))
-            .count();
-        let remote_hint = if remote_applicable == 0 {
-            "无 remote".to_string()
-        } else if remote_applicable < targets.len() {
-            format!("{}/{}", remote_applicable, targets.len())
-        } else {
-            String::new()
-        };
-        entries.push(MenuEntry::item(
-            "复制远端地址",
-            &remote_hint,
-            MenuAction::ContextCopyRemote,
-            remote_applicable > 0,
-            false,
-            false,
-        ));
-        entries.extend(self.git_context_entries(targets));
-        entries
-    }
-
-    fn build_dir_context_entries(&self, dir: &str, repos: &[RepoInfo]) -> Vec<MenuEntry> {
-        let mut entries = Vec::new();
-        entries.push(MenuEntry::header("目录操作"));
-        let collapsed = self.store.is_collapsed(dir);
-        let filter_active = self.store.filter_active();
-        entries.push(MenuEntry::item(
-            if collapsed { "展开此目录" } else { "折叠此目录" },
-            if filter_active {
-                "过滤/仅改动/仅看目录模式下自动展开"
-            } else {
-                ""
-            },
-            MenuAction::DirToggleCollapse(dir.to_string()),
-            !filter_active,
-            false,
-            false,
-        ));
-        entries.push(MenuEntry::item(
-            "仅看此目录",
-            "",
-            MenuAction::DirOnly(dir.to_string()),
-            true,
-            false,
-            false,
-        ));
-        let all_selected = !repos.is_empty()
-            && repos
-                .iter()
-                .all(|r| self.store.selection.contains(&r.abs_path));
-        entries.push(MenuEntry::item(
-            if all_selected {
-                "取消选择此目录"
-            } else {
-                "全选此目录下仓库"
-            },
-            if repos.is_empty() { "目录下没有仓库" } else { "" },
-            MenuAction::DirSelect {
-                dir: dir.to_string(),
-                select: !all_selected,
-            },
-            !repos.is_empty(),
-            false,
-            false,
-        ));
-        entries.push(MenuEntry::item(
-            "刷新目录下所有仓库",
-            "r",
-            MenuAction::ContextRefresh,
-            !repos.is_empty(),
-            false,
-            false,
-        ));
-        entries.push(MenuEntry::item(
-            "复制目录路径",
-            "",
-            MenuAction::DirCopy {
-                dir: dir.to_string(),
-                abs: false,
-            },
-            true,
-            false,
-            false,
-        ));
-        entries.push(MenuEntry::item(
-            "复制绝对路径",
-            "",
-            MenuAction::DirCopy {
-                dir: dir.to_string(),
-                abs: true,
-            },
-            true,
-            false,
-            false,
-        ));
-        entries.extend(self.git_context_entries(repos));
-        entries
-    }
-
-    fn build_file_context_entries(&self, file: &ChangedFile) -> Vec<MenuEntry> {
-        let untracked = file.xy == "??";
-        let staged = file.xy.chars().next().map(|c| c != '.' && c != '?').unwrap_or(false);
-        let unstaged = file.xy.chars().nth(1).map(|c| c != '.' && c != '?').unwrap_or(false);
-        let mut entries = Vec::new();
-        entries.push(MenuEntry::header("文件操作"));
-        entries.push(MenuEntry::item(
-            "查看 Diff",
-            "",
-            MenuAction::FileOpenDiff,
-            true,
-            false,
-            false,
-        ));
-        entries.push(MenuEntry::item(
-            "暂存此文件",
-            if untracked || unstaged { "" } else { "已全部暂存" },
-            MenuAction::FileAction(ActionId::StageFile),
-            untracked || unstaged,
-            false,
-            false,
-        ));
-        entries.push(MenuEntry::item(
-            "取消暂存此文件",
-            if untracked {
-                "未跟踪文件"
-            } else if !staged {
-                "无暂存改动"
-            } else {
-                ""
-            },
-            MenuAction::FileAction(ActionId::UnstageFile),
-            !untracked && staged,
-            false,
-            false,
-        ));
-        if untracked {
-            entries.push(MenuEntry::item(
-                "删除未跟踪文件…",
-                "",
-                MenuAction::FileAction(ActionId::CleanFile),
-                true,
-                true,
-                false,
-            ));
-        } else {
-            entries.push(MenuEntry::item(
-                "放弃此文件改动…",
-                if unstaged { "" } else { "无未暂存改动" },
-                MenuAction::FileAction(ActionId::DiscardFile),
-                unstaged,
-                true,
-                false,
-            ));
-        }
-        entries.push(MenuEntry::item(
-            "复制相对路径",
-            "",
-            MenuAction::FileCopy { abs: false },
-            true,
-            false,
-            false,
-        ));
-        entries.push(MenuEntry::item(
-            "复制绝对路径",
-            "",
-            MenuAction::FileCopy { abs: true },
-            true,
-            false,
-            false,
-        ));
-        entries
-    }
-
-    fn refresh_context_menu_entries(&mut self) {
-        let Some(menu) = self.menu.as_ref() else { return };
-        if menu.kind != MenuKind::Context {
-            return;
-        }
-        let Some(ctx) = menu.ctx.clone() else { return };
-        let entries = match &ctx {
-            ContextTarget::Repo { targets, .. } => {
-                let targets: Vec<RepoInfo> = targets
-                    .iter()
-                    .filter_map(|t| self.store.repos.iter().find(|r| r.abs_path == t.abs_path).cloned())
-                    .collect();
-                if targets.is_empty() {
-                    return;
-                }
-                let ctx2 = ContextTarget::Repo {
-                    targets: targets.clone(),
-                    summary: ctx.summary(),
-                    single: targets.len() == 1,
-                };
-                let entries = self.build_repo_context_entries(&targets);
-                if let Some(m) = self.menu.as_mut() {
-                    m.ctx = Some(ctx2);
-                }
-                entries
-            }
-            ContextTarget::Dir { dir, repos, .. } => {
-                let fresh: Vec<RepoInfo> = self
-                    .store
-                    .repos
-                    .iter()
-                    .filter(|r| r.path == *dir || r.path.starts_with(&format!("{}/", dir)))
-                    .cloned()
-                    .collect();
-                let _ = repos;
-                let dirty = fresh.iter().filter(|r| r.is_dirty_or_error()).count();
-                let ctx2 = ContextTarget::Dir {
-                    dir: dir.clone(),
-                    repos: fresh.clone(),
-                    summary: format!("目录 {}（{} 个仓库，{} 个有改动）", dir, fresh.len(), dirty),
-                };
-                let entries = self.build_dir_context_entries(dir, &fresh);
-                if let Some(m) = self.menu.as_mut() {
-                    m.summary = ctx2.summary();
-                    m.ctx = Some(ctx2);
-                }
-                entries
-            }
-            ContextTarget::File { .. } => return,
-        };
-        if let Some(menu) = self.menu.as_mut() {
-            let prev_selected = menu.selected;
-            menu.entries = entries;
-            let still_ok = menu
-                .entries
-                .get(prev_selected)
-                .map(|e| e.is_selectable())
-                .unwrap_or(false);
-            if !still_ok {
-                menu.selected = menu
-                    .entries
-                    .iter()
-                    .position(|e| e.is_selectable())
-                    .unwrap_or(0);
-            }
-        }
-    }
-
-    // ---------- Picker ----------
-
-    fn open_picker(&mut self, kind: PickerKind, action: ActionId, targets: Vec<RepoInfo>, skip_unavailable: bool) {
-        if kind == PickerKind::Model {
-            self.open_model_picker();
-            return;
-        }
-        let Some(primary) = targets.first().cloned() else { return };
-        let origin_batch = self.mode == Mode::Batch;
-        self.picker_seq += 1;
-        let seq = self.picker_seq;
-        let title = match kind {
-            PickerKind::Branch => "切换分支",
-            PickerKind::Commit => "重置到提交",
-            PickerKind::Model => "选择 AI 模型",
-        };
-        let summary = match kind {
-            PickerKind::Branch => format!(
-                "目标：{} · 正在读取 {} 的分支…",
-                picker_target_summary(&targets),
-                primary.path
-            ),
-            PickerKind::Commit => format!(
-                "目标：{} · 正在读取 {} 的提交…",
-                picker_target_summary(&targets),
-                primary.path
-            ),
-            PickerKind::Model => String::new(),
-        };
-        let buttons = match kind {
-            PickerKind::Branch => vec![
-                PickerButton { id: "refresh".into(), label: "刷新 r".into(), danger: false },
-                PickerButton { id: "manual".into(), label: "手动输入 i".into(), danger: false },
-                PickerButton { id: "cancel".into(), label: "取消 Esc".into(), danger: true },
-            ],
-            PickerKind::Commit => vec![
-                PickerButton { id: "more".into(), label: "加载更多 +".into(), danger: false },
-                PickerButton { id: "refresh".into(), label: "刷新 r".into(), danger: false },
-                PickerButton { id: "manual".into(), label: "手动输入 i".into(), danger: false },
-                PickerButton { id: "cancel".into(), label: "取消 Esc".into(), danger: true },
-            ],
-            PickerKind::Model => Vec::new(),
-        };
-        self.picker = Some(PickerState {
-            kind,
-            title: title.to_string(),
-            summary,
-            items: Vec::new(),
-            selected: 0,
-            scroll: 0,
-            loading: true,
-            loading_more: false,
-            error: None,
-            empty_text: match kind {
-                PickerKind::Branch => "没有本地分支（按 i 手动输入）".to_string(),
-                PickerKind::Commit => "没有提交（按 i 手动输入 ref）".to_string(),
-                PickerKind::Model => String::new(),
-            },
-            has_more: false,
-            action,
-            targets: targets.clone(),
-            primary_path: primary.path.clone(),
-            origin_batch,
-            skip_unavailable,
-            seq,
-            buttons,
-            box_rect: Rect::default(),
-            list_height: 10,
-            scroll_max: 0,
-        });
-        self.mode = Mode::Picker;
-        self.hover = None;
-        let tx = self.tx.clone();
-        let repo_abs = primary.abs_path.clone();
-        match kind {
-            PickerKind::Branch => {
-                std::thread::spawn(move || {
-                    let result = list_branches(&repo_abs);
-                    let _ = tx.send(AppEvent::Branches {
-                        seq,
-                        repo_abs,
-                        result,
-                    });
-                });
-            }
-            PickerKind::Commit => {
-                let repo_abs2 = repo_abs.clone();
-                std::thread::spawn(move || {
-                    let result = list_commits(&repo_abs2, 0, 10);
-                    let _ = tx.send(AppEvent::Commits {
-                        seq,
-                        skip: 0,
-                        result,
-                    });
-                });
-            }
-            PickerKind::Model => {}
-        }
-    }
-
-    fn picker_move(&mut self, delta: isize) {
-        let Some(p) = self.picker.as_mut() else { return };
-        if p.items.is_empty() {
-            return;
-        }
-        let mut idx = p.selected as isize;
-        let len = p.items.len() as isize;
-        loop {
-            idx += delta;
-            if idx < 0 || idx >= len {
-                return;
-            }
-            if !p.items[idx as usize].disabled {
-                p.selected = idx as usize;
-                break;
-            }
-        }
-        let h = p.list_height.max(1);
-        if p.selected < p.scroll {
-            p.scroll = p.selected;
-        } else if p.selected >= p.scroll + h {
-            p.scroll = p.selected + 1 - h;
-        }
-    }
-
-    fn picker_edge(&mut self, last: bool) {
-        let Some(p) = self.picker.as_mut() else { return };
-        let target = if last {
-            p.items.iter().rposition(|it| !it.disabled)
-        } else {
-            p.items.iter().position(|it| !it.disabled)
-        };
-        if let Some(i) = target {
-            p.selected = i;
-            let h = p.list_height.max(1);
-            if p.selected < p.scroll {
-                p.scroll = p.selected;
-            } else if p.selected >= p.scroll + h {
-                p.scroll = p.selected + 1 - h;
-            }
-        }
-    }
-
-    fn picker_confirm(&mut self) {
-        let Some(p) = self.picker.as_ref() else { return };
-        let Some(item) = p.items.get(p.selected) else { return };
-        if item.disabled {
-            return;
-        }
-        let value = item.value.clone();
-        let kind = p.kind;
-        let action = p.action;
-        let targets = p.targets.clone();
-        let skip = p.skip_unavailable;
-        match kind {
-            PickerKind::Branch => {
-                self.picker = None;
-                self.mode = Mode::List;
-                self.execute_batch(action, &value, targets, skip);
-            }
-            PickerKind::Commit => {
-                self.picker = None;
-                self.mode = Mode::List;
-                self.open_confirm(action, value, targets, skip);
-            }
-            PickerKind::Model => {
-                self.config.acp_model = value;
-                self.picker = None;
-                self.mode = Mode::Settings;
-                self.persist_config("AI 模型已保存");
-            }
-        }
-    }
-
-    fn picker_cancel(&mut self) {
-        let Some(p) = self.picker.take() else { return };
-        if p.kind == PickerKind::Model {
-            self.mode = Mode::Settings;
-            self.show_toast("已取消", theme::MUTED);
-            return;
-        }
-        let title = match p.kind {
-            PickerKind::Branch => "已取消切换分支",
-            PickerKind::Commit => "已取消重置",
-            PickerKind::Model => "已取消",
-        };
-        self.mode = if p.origin_batch { Mode::Batch } else { Mode::List };
-        self.show_toast(title, theme::MUTED);
-    }
-
-    fn picker_refresh(&mut self) {
-        let Some(p) = self.picker.as_ref() else { return };
-        let kind = p.kind;
-        if kind == PickerKind::Model {
-            self.open_model_picker();
-            return;
-        }
-        let action = p.action;
-        let targets = p.targets.clone();
-        let skip = p.skip_unavailable;
-        let origin_batch = p.origin_batch;
-        let _ = origin_batch;
-        if self.mode == Mode::Batch {
-            // 理论上 picker 覆盖了 mode；保留原 origin
-            self.mode = if p.origin_batch { Mode::Batch } else { Mode::List };
-        }
-        self.open_picker(kind, action, targets, skip);
-    }
-
-    fn picker_manual_input(&mut self) {
-        let Some(p) = self.picker.take() else { return };
-        if p.kind == PickerKind::Model {
-            self.mode = Mode::Settings;
-            self.open_setting_input(SettingField::AcpModel);
-            return;
-        }
-        let return_mode = if p.origin_batch { Mode::Batch } else { Mode::List };
-        self.mode = return_mode;
-        self.open_prompt(p.action, p.targets, p.skip_unavailable, return_mode);
-    }
-
-    fn picker_load_more(&mut self) {
-        let Some(p) = self.picker.as_mut() else { return };
-        if p.kind != PickerKind::Commit {
-            return;
-        }
-        if p.loading_more || p.loading {
-            return;
-        }
-        if !p.has_more {
-            self.show_toast("没有更多提交了", theme::MUTED);
-            return;
-        }
-        p.loading_more = true;
-        p.summary = format!("目标：{} · 正在加载更多提交…", picker_target_summary(&p.targets));
-        let seq = p.seq;
-        let skip = p.items.len();
-        let repo_abs = p.primary_path.clone();
-        // 需要 abs 路径
-        let abs = self
-            .store
-            .repos
-            .iter()
-            .find(|r| r.path == repo_abs)
-            .map(|r| r.abs_path.clone())
-            .unwrap_or_else(|| format!("{}/{}", self.root, repo_abs));
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let result = list_commits(&abs, skip, 10);
-            let _ = tx.send(AppEvent::Commits { seq, skip, result });
-        });
-    }
-
-    // ---------- Diff ----------
-
-    fn enter_diff(&mut self, select_file: Option<&str>) {
-        let Some(row) = self.current_row() else { return };
-        let repo_abs = match row {
-            ListRow::Repo { repo, .. } => Some(repo.abs_path.clone()),
-            ListRow::Dir { repos, .. } => repos
-                .iter()
-                .find(|r| r.dirty && !r.changes.is_empty())
-                .or_else(|| repos.iter().find(|r| !r.changes.is_empty()))
-                .map(|r| r.abs_path.clone()),
-        };
-        let Some(abs) = repo_abs else {
-            self.show_toast("没有可查看的改动", theme::YELLOW);
-            return;
-        };
-        self.enter_diff_for(&abs, select_file);
-    }
-
-    fn enter_diff_for(&mut self, repo_abs: &str, select_file: Option<&str>) {
-        let fresh = read_repo_status(&self.root, repo_abs);
-        // 更新 store 中对应仓库
-        if let Some(slot) = self.store.repos.iter_mut().find(|r| r.abs_path == repo_abs) {
-            let remote = slot.remote.clone();
-            let remote_loaded = slot.remote_loaded;
-            *slot = fresh.clone();
-            slot.remote = remote;
-            slot.remote_loaded = remote_loaded;
-        }
-        self.rebuild_rows();
-        if let Some(err) = &fresh.error {
-            self.show_toast(&format!("读取仓库失败：{}", err), theme::RED);
-            return;
-        }
-        if fresh.changes.is_empty() {
-            self.show_toast("没有可查看的改动", theme::YELLOW);
-            return;
-        }
-        let mut selected = 0;
-        if let Some(path) = select_file {
-            if let Some(pos) = fresh.changes.iter().position(|f| f.path == path) {
-                selected = pos;
-            }
-        }
-        self.diff_seq += 1;
-        let seq = self.diff_seq;
-        self.diff = Some(DiffState {
-            repo: fresh.clone(),
-            files: fresh.changes.clone(),
-            selected,
-            file_scroll: 0,
-            scroll: 0,
-            diff: None,
-            loading: true,
-            error: None,
-            seq,
-            view_h: 10,
-            max_scroll: 0,
-            files_view_h: 10,
-        });
-        self.diff_scroll = 0;
-        self.diff_sel = None;
-        self.diff_lines.clear();
-        self.diff_view = None;
-        self.pane_drag = None;
-        self.mode = Mode::Diff;
-        self.clear_detail_selection();
-        self.hover = None;
-        self.load_selected_diff();
-    }
-
-    fn load_selected_diff(&mut self) {
-        let Some(diff) = self.diff.as_ref() else { return };
-        let Some(file) = diff.files.get(diff.selected).cloned() else { return };
-        self.diff_seq += 1;
-        let seq = self.diff_seq;
-        let repo_abs = diff.repo.abs_path.clone();
-        if let Some(d) = self.diff.as_mut() {
-            d.seq = seq;
-            d.loading = true;
-            d.diff = None;
-            d.error = None;
-            d.scroll = 0;
-        }
-        self.diff_scroll = 0;
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let result = load_file_diff(&repo_abs, file);
-            let _ = tx.send(AppEvent::DiffLoaded { seq, result });
-        });
-    }
-
-    fn diff_move_file(&mut self, delta: isize) {
-        let Some(diff) = self.diff.as_mut() else { return };
-        if diff.files.is_empty() {
-            return;
-        }
-        let next = (diff.selected as isize + delta).clamp(0, diff.files.len() as isize - 1) as usize;
-        if next == diff.selected {
-            return;
-        }
-        diff.selected = next;
-        let h = diff.files_view_h.max(1);
-        if diff.selected < diff.file_scroll {
-            diff.file_scroll = diff.selected;
-        } else if diff.selected >= diff.file_scroll + h {
-            diff.file_scroll = diff.selected + 1 - h;
-        }
-        self.load_selected_diff();
-    }
-
-    fn select_diff_file_by_path(&mut self, path: &str) {
-        let Some(diff) = self.diff.as_mut() else { return };
-        if let Some(pos) = diff.files.iter().position(|f| f.path == path) {
-            diff.selected = pos;
-            let h = diff.files_view_h.max(1);
-            if diff.selected < diff.file_scroll {
-                diff.file_scroll = diff.selected;
-            } else if diff.selected >= diff.file_scroll + h {
-                diff.file_scroll = diff.selected + 1 - h;
-            }
-            self.load_selected_diff();
-        }
-    }
-
-    fn diff_scroll_by(&mut self, delta: isize) {
-        let Some(diff) = self.diff.as_ref() else { return };
-        let max = diff.max_scroll;
-        let next = (diff.scroll as isize + delta).clamp(0, max as isize) as usize;
-        if let Some(d) = self.diff.as_mut() {
-            d.scroll = next;
-        }
-        self.diff_scroll = next;
-    }
-
-    fn close_diff(&mut self) {
-        self.diff = None;
-        self.diff_sel = None;
-        self.diff_lines.clear();
-        self.diff_view = None;
-        self.pane_drag = None;
-        self.mode = Mode::List;
-        self.hover = None;
     }
 
     // ---------- 事件处理 ----------
@@ -3366,6 +2069,15 @@ impl App {
         while let Ok(ev) = self.rx.try_recv() {
             self.handle_app_event(ev);
             changed = true;
+        }
+        if let Some(modal) = self.commit_modal.as_mut() {
+            if let Some(started) = modal.gen_started {
+                let secs = started.elapsed().as_secs();
+                if secs != modal.gen_elapsed_secs {
+                    modal.gen_elapsed_secs = secs;
+                    changed = true;
+                }
+            }
         }
         changed
     }
@@ -3383,14 +2095,15 @@ impl App {
                     self.set_status(&format!("正在加载仓库状态… 0/{}", total), theme::YELLOW);
                 }
                 LoadMessage::Progress { done, total } => {
-                    self.load_done = done;
+                    self.load_done = self.load_done.max(done);
                     self.load_total = total;
-                    self.set_status(&format!("正在加载仓库状态… {}/{}", done, total), theme::YELLOW);
+                    self.set_status(&format!("正在加载仓库状态… {}/{}", self.load_done, total), theme::YELLOW);
                 }
                 LoadMessage::Done { repos, .. } => {
                     self.loading = false;
                     self.scanning = false;
                     let n = repos.len();
+                    self.load_done = n;
                     self.store.set_repos(repos);
                     self.prune_commit_selections();
                     self.rebuild_rows();
@@ -3401,6 +2114,7 @@ impl App {
             }
             AppEvent::BatchProgress { done, total } => {
                 if let Some(result) = self.result.as_mut() {
+                    if done <= result.done { return; }
                     result.done = done;
                     result.total = total;
                 }
@@ -3418,13 +2132,15 @@ impl App {
                 let ok = results.iter().filter(|r| r.ok).count();
                 let fail = results.iter().filter(|r| !r.ok && !r.skipped).count();
                 let skipped = results.iter().filter(|r| r.skipped).count();
-                let affected: Vec<String> = results
+                let affected: HashSet<String> = results
                     .iter()
                     .filter(|r| !r.skipped)
                     .map(|r| r.repo_abs.clone())
                     .collect();
                 if let Some(result) = self.result.as_mut() {
                     result.results = results;
+                    result.counts = (ok, fail, skipped);
+                    result.width = 0;
                     result.executing = false;
                     result.total = ok + fail + skipped;
                 }
@@ -3441,7 +2157,10 @@ impl App {
                     .filter(|r| affected.contains(&r.abs_path))
                     .cloned()
                     .collect();
-                let _ = action_id;
+                if matches!(action_id, ActionId::Status | ActionId::Log) || affected.is_empty() {
+                    self.set_status(&format!("{}: {}", title, parts.join(" · ")), color);
+                    return;
+                }
                 if targets.is_empty() {
                     self.show_toast(&msg, color);
                 } else {
@@ -3449,109 +2168,59 @@ impl App {
                     self.spawn_refresh(targets, Some((msg, color)));
                 }
             }
-            AppEvent::RepoRefreshed(fresh) => {
-                if let Some(slot) = self.store.repos.iter_mut().find(|r| r.abs_path == fresh.abs_path) {
-                    let remote = slot.remote.clone();
-                    let remote_loaded = slot.remote_loaded;
-                    *slot = fresh;
-                    slot.remote = remote;
-                    slot.remote_loaded = remote_loaded;
+            AppEvent::RefreshComplete { seq, request, background, repos } => {
+                if seq != self.load_seq {
+                    return;
                 }
-                self.prune_commit_selections();
-            }
-            AppEvent::RefreshComplete { count } => {
-                self.pending_refresh = self.pending_refresh.saturating_sub(1);
-                self.prune_commit_selections();
-                self.rebuild_rows();
-                if self.pending_refresh == 0 {
-                    if let Some((msg, color)) = self.refresh_toast.take() {
-                        self.show_toast(&msg, color);
-                    } else if count > 0 {
-                        self.show_toast(&format!("已刷新 {} 个仓库", count), theme::GREEN);
+                let mut updated: HashMap<_, _> = repos.into_iter().filter(|r| {
+                    self.latest_refresh.get(&r.abs_path) == Some(&request)
+                }).map(|r| (r.abs_path.clone(), r)).collect();
+                if updated.is_empty() { return; }
+                for path in updated.keys() { self.latest_refresh.remove(path); }
+                let refresh_diff = self.diff.as_ref().is_some_and(|d| updated.contains_key(&d.repo.abs_path));
+                for slot in &mut self.store.repos {
+                    if let Some(mut fresh) = updated.remove(&slot.abs_path) {
+                        fresh.remote = std::mem::take(&mut slot.remote);
+                        fresh.remote_loaded = slot.remote_loaded;
+                        *slot = fresh;
                     }
                 }
-                if self.mode == Mode::Diff {
-                    // 刷新 diff 仓库文件列表
-                    if let Some(diff) = self.diff.as_ref() {
-                        if let Some(fresh) = self.store.repos.iter().find(|r| r.abs_path == diff.repo.abs_path).cloned() {
-                            let files = fresh.changes.clone();
-                            if let Some(d) = self.diff.as_mut() {
-                                d.repo = fresh;
-                                d.files = files;
-                                if d.selected >= d.files.len() {
-                                    d.selected = d.files.len().saturating_sub(1);
-                                }
-                            }
+                self.prune_commit_selections();
+                self.rebuild_rows();
+                if self.latest_refresh.is_empty() {
+                    if let Some((msg, color)) = self.refresh_toast.take() {
+                        if self.mode == Mode::Result {
+                            self.set_status(&msg, color);
+                        } else {
+                            self.show_toast(&msg, color);
                         }
                     }
                 }
+                if refresh_diff { self.refresh_open_diff(background); }
                 self.maybe_load_cursor_remote();
             }
-            AppEvent::RemoteLoaded { abs_path, remote } => {
-                self.pending_remote.remove(&abs_path);
-                if let Some(slot) = self.store.repos.iter_mut().find(|r| r.abs_path == abs_path) {
-                    slot.remote = remote;
-                    slot.remote_loaded = true;
+            AppEvent::RemoteLoaded { seq, remotes } => {
+                if seq != self.load_seq { return; }
+                let mut remotes: HashMap<_, _> = remotes.into_iter().collect();
+                self.refresh_context_menu_entries(&remotes);
+                for path in remotes.keys() {
+                    self.pending_remote.remove(path);
                 }
-                self.rebuild_rows();
-                self.refresh_context_menu_entries();
+                for slot in &mut self.store.repos {
+                    if let Some(remote) = remotes.remove(&slot.abs_path) {
+                        slot.remote = remote;
+                        slot.remote_loaded = true;
+                    }
+                }
             }
-            AppEvent::Branches { seq, repo_abs, result } => {
-                let Some(p) = self.picker.as_mut() else { return };
-                if p.seq != seq || p.kind != PickerKind::Branch {
-                    return;
+            AppEvent::PushRefs { seq, lists } => {
+                if let Some(p) = self.picker.as_mut().filter(|p| p.seq == seq && p.kind == PickerKind::Push) {
+                    p.set_push_refs(lists);
                 }
-                p.loading = false;
-                let path = self
-                    .store
-                    .repos
-                    .iter()
-                    .find(|r| r.abs_path == repo_abs)
-                    .map(|r| r.path.clone())
-                    .unwrap_or(repo_abs);
-                match result {
-                    Ok(branches) => {
-                        p.items = branches
-                            .iter()
-                            .map(|b| PickerItem {
-                                label: b.name.clone(),
-                                hint: if b.current {
-                                    "当前分支".to_string()
-                                } else if !b.upstream.is_empty() {
-                                    format!("→ {}", b.upstream)
-                                } else {
-                                    b.date.clone()
-                                },
-                                active: b.current,
-                                disabled: b.current,
-                                reason: "当前分支".to_string(),
-                                value: b.name.clone(),
-                            })
-                            .collect();
-                        p.summary = format!(
-                            "目标：{} · 分支来自 {}（共 {} 个本地分支）",
-                            picker_target_summary(&p.targets),
-                            path,
-                            p.items.len()
-                        );
-                        p.selected = p
-                            .items
-                            .iter()
-                            .position(|it| !it.disabled)
-                            .unwrap_or(0);
-                        p.scroll = 0;
-                    }
-                    Err(e) => {
-                        p.items.clear();
-                        p.error = Some(e.clone());
-                        p.summary = format!(
-                            "目标：{} · 读取 {} 的分支失败：{}",
-                            picker_target_summary(&p.targets),
-                            path,
-                            e
-                        );
-                        p.empty_text = format!("读取分支失败：{}（按 i 手动输入）", e);
-                    }
+            }
+            AppEvent::Branches { seq, lists } => {
+                if let Some(p) = self.picker.as_mut().filter(|p| p.seq == seq && p.kind == PickerKind::Branch) {
+                    p.set_branches(lists);
                 }
             }
             AppEvent::Commits { seq, skip, result } => {
@@ -3574,7 +2243,7 @@ impl App {
                                 active: false,
                                 disabled: false,
                                 reason: String::new(),
-                                value: c.short,
+                                value: c.hash,
                             });
                         }
                         p.has_more = has_more;
@@ -3680,7 +2349,7 @@ impl App {
             }
             AppEvent::DiffLoaded { seq, result } => {
                 let Some(diff) = self.diff.as_mut() else { return };
-                if diff.seq != seq || self.mode != Mode::Diff {
+                if diff.seq != seq {
                     return;
                 }
                 diff.loading = false;
@@ -3688,6 +2357,7 @@ impl App {
                     diff.error = Some(err.clone());
                 }
                 diff.diff = Some(result);
+                diff.wrapped.clear();
                 diff.scroll = 0;
                 self.diff_scroll = 0;
             }
@@ -3726,8 +2396,7 @@ impl App {
                 }
             }
             AppEvent::CommitAi { seq, result } => {
-                let matches_seq = self.commit_modal.as_ref().map(|m| m.gen_seq == seq).unwrap_or(false);
-                if !matches_seq {
+                if self.ai_seq != seq || !self.commit_modal.as_ref().is_some_and(|m| m.generating) {
                     return;
                 }
                 if let Some(modal) = self.commit_modal.as_mut() {
@@ -3753,29 +2422,61 @@ impl App {
         if self.mode != Mode::List || !self.config.auto_remote {
             return;
         }
-        let Some(ListRow::Repo { repo, .. }) = self.current_row() else {
-            self.detail_repo_loaded_for = None;
-            return;
-        };
-        if repo.remote_loaded || self.pending_remote.contains(&repo.abs_path) {
-            return;
+        let Some(ListRow::Repo { index, .. }) = self.rows.get(self.cursor) else { return };
+        let repo = &self.store.repos[*index];
+        if !repo.remote_loaded && self.pending_remote.insert(repo.abs_path.clone()) {
+            self.load_remotes(vec![repo.abs_path.clone()]);
         }
-        self.pending_remote.insert(repo.abs_path.clone());
-        let abs = repo.abs_path.clone();
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let remote = load_remote_for(&abs);
-            let _ = tx.send(AppEvent::RemoteLoaded {
-                abs_path: abs,
-                remote,
-            });
-        });
+    }
+
+    pub fn minimum_size(&self) -> (u16, u16) {
+        match self.mode {
+            Mode::Commit => (44, 16),
+            Mode::Confirm => (38, 10),
+            Mode::Settings => (30, 13),
+            _ => (30, 10),
+        }
+    }
+
+    pub fn too_small(&self) -> bool {
+        let (width, height) = self.minimum_size();
+        self.term_size.0 < width || self.term_size.1 < height
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.kind != crossterm::event::KeyEventKind::Press
             && key.kind != crossterm::event::KeyEventKind::Repeat
         {
+            return;
+        }
+        if self.diagnostics {
+            if matches!(key.code, KeyCode::Esc | KeyCode::F(12) | KeyCode::Char('q')) {
+                self.diagnostics = false;
+            }
+            return;
+        }
+        if key.code == KeyCode::F(12) && key.kind == crossterm::event::KeyEventKind::Press {
+            self.diagnostics = true;
+            self.scroll_drag = None;
+            self.detail_dragging = false;
+            self.detail_pending_click = None;
+            self.pane_drag = None;
+            return;
+        }
+        if self.busy || self.commit_modal.as_ref().is_some_and(|m| m.submitting) {
+            return;
+        }
+        if self.too_small() {
+            match key.code {
+                KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
+                KeyCode::Char('q') if self.mode == Mode::List && self.input.is_none() => self.quit = true,
+                KeyCode::Esc if self.picker.is_some() => self.handle_picker_key(key),
+                KeyCode::Esc if self.input.is_some() => self.cancel_input(),
+                KeyCode::Esc if self.mode == Mode::Confirm => self.confirm_no(),
+                KeyCode::Esc if self.mode == Mode::Commit => self.close_commit_modal(),
+                KeyCode::Esc if self.mode == Mode::Settings => self.close_settings(),
+                _ => {}
+            }
             return;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -3830,9 +2531,6 @@ impl App {
             self.handle_input_key(key);
             return;
         }
-        if self.busy {
-            return;
-        }
         match self.mode {
             Mode::List => self.handle_list_key(key),
             Mode::Batch => self.handle_batch_key(key),
@@ -3885,32 +2583,52 @@ impl App {
         }
     }
 
-    fn handle_picker_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc => self.picker_cancel(),
-            KeyCode::Up | KeyCode::Char('k') => self.picker_move(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.picker_move(1),
-            KeyCode::PageUp => {
-                for _ in 0..8 {
-                    self.picker_move(-1);
-                }
-            }
-            KeyCode::PageDown => {
-                for _ in 0..8 {
-                    self.picker_move(1);
-                }
-            }
-            KeyCode::Home | KeyCode::Char('g') => self.picker_edge(false),
-            KeyCode::End | KeyCode::Char('G') => self.picker_edge(true),
-            KeyCode::Enter | KeyCode::Char('\n') => self.picker_confirm(),
-            KeyCode::Char('r') => self.picker_refresh(),
-            KeyCode::Char('i') => self.picker_manual_input(),
-            KeyCode::Char('+') => self.picker_load_more(),
-            _ => {}
+    pub fn editing_prompt(&self) -> bool {
+        matches!(self.input.as_ref().map(|i| &i.purpose), Some(InputPurpose::SettingText { field: SettingField::CommitPrompt }))
+    }
+
+    fn reset_prompt(&mut self) {
+        if self.editing_prompt() {
+            let input = self.input.as_mut().unwrap();
+            input.value = acp::DEFAULT_PROMPT.into();
+            input.cursor = input.value.chars().count();
+            input.error = None;
         }
     }
 
+    pub fn handle_paste(&mut self, text: &str) {
+        if self.busy || self.too_small() || self.diagnostics || self.menu.is_some() || self.picker.is_some() { return; }
+        let multiline = self.editing_prompt() || self.mode == Mode::Commit;
+        let mut text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ");
+        if !multiline { text = text.replace('\n', " "); }
+        text.retain(|c| c == '\n' || !c.is_control());
+        let (value, cursor) = if let Some(i) = &mut self.input {
+            i.error = None;
+            (&mut i.value, &mut i.cursor)
+        } else if let Some(m) = self.commit_modal.as_mut().filter(|m| !m.files_focused && !m.submitting && !m.generating) {
+            m.error = None;
+            (&mut m.message, &mut m.cursor)
+        } else { return };
+        value.insert_str(char_to_byte(value, *cursor), &text);
+        *cursor += text.chars().count();
+        self.on_input_changed();
+    }
+
     fn handle_input_key(&mut self, key: KeyEvent) {
+        if self.editing_prompt() {
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+            match key.code {
+                KeyCode::Char('s' | 'S') if ctrl => return self.submit_input(),
+                KeyCode::Char('r' | 'R') if ctrl => return self.reset_prompt(),
+                KeyCode::Enter | KeyCode::Char('\n') => return self.handle_paste("\n"),
+                KeyCode::Home | KeyCode::End | KeyCode::Up | KeyCode::Down => {
+                    let input = self.input.as_mut().unwrap();
+                    input.cursor = line_cursor(&input.value, input.cursor, key.code);
+                    return;
+                }
+                _ => {}
+            }
+        }
         match key.code {
             KeyCode::Esc => self.cancel_input(),
             KeyCode::Enter | KeyCode::Char('\n') => self.submit_input(),
@@ -4048,6 +2766,7 @@ impl App {
             KeyCode::Char('r') => self.refresh_current_row(),
             KeyCode::Char('d') => self.enter_diff(None),
             KeyCode::Char('c') => self.open_commit_modal_current(),
+            KeyCode::Char('P') => self.trigger_batch_action(find_action(ActionId::Push).unwrap()),
             KeyCode::Char('m') | KeyCode::F(10) => self.open_context_for_cursor(None),
             KeyCode::Up | KeyCode::Char('k') => {
                 self.move_cursor_by(-1);
@@ -4105,19 +2824,19 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::List;
-                self.show_toast("已取消", theme::MUTED);
+                self.hover = None;
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 if self.batch.selected > 0 {
                     self.batch.selected -= 1;
                 }
-                self.ensure_batch_visible(action_list.len());
+                self.batch.ensure_visible(action_list.len());
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 if self.batch.selected + 1 < action_list.len() {
                     self.batch.selected += 1;
                 }
-                self.ensure_batch_visible(action_list.len());
+                self.batch.ensure_visible(action_list.len());
             }
             KeyCode::Enter | KeyCode::Char('\n') => {
                 if let Some(def) = action_list.get(self.batch.selected).cloned() {
@@ -4131,56 +2850,6 @@ impl App {
             }
             _ => {}
         }
-    }
-
-    fn ensure_batch_visible(&mut self, total: usize) {
-        let h = self.batch.view_h.max(1);
-        if self.batch.selected < self.batch.scroll {
-            self.batch.scroll = self.batch.selected;
-        } else if self.batch.selected >= self.batch.scroll + h {
-            self.batch.scroll = self.batch.selected + 1 - h;
-        }
-        let max_scroll = total.saturating_sub(h);
-        if self.batch.scroll > max_scroll {
-            self.batch.scroll = max_scroll;
-        }
-    }
-
-    fn handle_diff_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc => {
-                if self.diff_sel.is_some() {
-                    self.clear_pane_selection(TextPane::Diff);
-                    self.show_toast("已清除文本选区", theme::MUTED);
-                } else {
-                    self.close_diff();
-                }
-            }
-            KeyCode::Char('q') | KeyCode::Char('d') => self.close_diff(),
-            KeyCode::Up | KeyCode::Char('k') => self.diff_move_file(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.diff_move_file(1),
-            KeyCode::PageUp => self.diff_scroll_by(-((self.diff_view_h as isize * 85) / 100).max(1)),
-            KeyCode::PageDown => self.diff_scroll_by(((self.diff_view_h as isize * 85) / 100).max(1)),
-            KeyCode::Home | KeyCode::Char('g') => self.diff_scroll_by(-(self.diff_max_scroll as isize)),
-            KeyCode::End | KeyCode::Char('G') => self.diff_scroll_by(self.diff_max_scroll as isize),
-            KeyCode::Char('m') | KeyCode::F(10) => self.open_file_context_for_diff_cursor(None),
-            KeyCode::Char(' ') => {
-                if let Some(idx) = self.diff.as_ref().map(|d| d.selected) {
-                    self.toggle_diff_file_check(idx);
-                }
-            }
-            KeyCode::Char('a') => self.toggle_diff_all_checks(),
-            KeyCode::Char('c') => self.open_commit_modal_diff(),
-            _ => {}
-        }
-    }
-
-    fn open_file_context_for_diff_cursor(&mut self, pointer: Option<(u16, u16)>) {
-        let Some(diff) = self.diff.as_ref() else { return };
-        let Some(file) = diff.files.get(diff.selected).cloned() else { return };
-        let (x, y) = pointer.unwrap_or((self.term_size.0 / 2, self.term_size.1 / 2));
-        let repo = diff.repo.clone();
-        self.open_file_context(repo, file, true, x, y);
     }
 
     fn handle_help_key(&mut self, key: KeyEvent) {
@@ -4223,11 +2892,7 @@ impl App {
                     self.show_toast("已清除文本选区", theme::MUTED);
                     return;
                 }
-                self.mode = Mode::List;
-                self.result_sel = None;
-                self.result_lines.clear();
-                self.result_view = None;
-                self.hover = None;
+                self.close_result();
             }
             KeyCode::Up | KeyCode::Char('k') => self.result_scroll_by(-1),
             KeyCode::Down | KeyCode::Char('j') => self.result_scroll_by(1),
@@ -4239,13 +2904,29 @@ impl App {
         }
     }
 
+    fn close_result(&mut self) {
+        self.result = None;
+        self.mode = if self.diff.is_some() { Mode::Diff } else { Mode::List };
+        self.result_sel = None;
+        self.result_lines.clear();
+        self.result_view = None;
+        self.hover = None;
+    }
+
     fn result_scroll_by(&mut self, delta: isize) {
         let next = (self.result_scroll as isize + delta).clamp(0, self.result_max_scroll as isize) as usize;
         self.result_scroll = next;
     }
 
     fn handle_confirm_key(&mut self, key: KeyEvent) {
+        let Some(c) = self.confirm.as_mut() else { return };
         match key.code {
+            KeyCode::Up | KeyCode::Char('k') => c.scroll = c.scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => c.scroll = (c.scroll + 1).min(c.max_scroll),
+            KeyCode::PageUp => c.scroll = c.scroll.saturating_sub(c.view_h),
+            KeyCode::PageDown => c.scroll = (c.scroll + c.view_h).min(c.max_scroll),
+            KeyCode::Home | KeyCode::Char('g') => c.scroll = 0,
+            KeyCode::End | KeyCode::Char('G') => c.scroll = c.max_scroll,
             KeyCode::Char('y') | KeyCode::Char('Y') => self.confirm_yes(),
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.confirm_no(),
             _ => {}
@@ -4254,15 +2935,24 @@ impl App {
 
     // ---------- 鼠标 ----------
 
-    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+        if self.diagnostics {
+            if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                self.diagnostics = false;
+                return true;
+            }
+            return false;
+        }
+        if self.too_small() { return false; }
         let x = mouse.column;
         let y = mouse.row;
         match mouse.kind {
-            MouseEventKind::Moved => self.handle_mouse_move(x, y),
+            MouseEventKind::Moved => return self.handle_mouse_move(x, y),
             MouseEventKind::Down(MouseButton::Left) => self.handle_left_down(x, y),
             MouseEventKind::Down(MouseButton::Right) => self.handle_right_down(x, y),
             MouseEventKind::Up(_) => {
                 self.scroll_drag = None;
+                if !self.detail_dragging && self.pane_drag.is_none() { return false; }
                 self.finish_detail_drag();
                 self.finish_pane_drag();
             }
@@ -4273,12 +2963,15 @@ impl App {
                     self.update_detail_drag(x, y);
                 } else if self.pane_drag.is_some() {
                     self.update_pane_drag(x, y);
+                } else {
+                    return false;
                 }
             }
             MouseEventKind::ScrollUp => self.handle_scroll(x, y, -3),
             MouseEventKind::ScrollDown => self.handle_scroll(x, y, 3),
-            _ => {}
+            _ => return false,
         }
+        true
     }
 
     fn hit_at(&self, x: u16, y: u16) -> Option<HitId> {
@@ -4291,15 +2984,17 @@ impl App {
         None
     }
 
-    fn handle_mouse_move(&mut self, x: u16, y: u16) {
+    fn handle_mouse_move(&mut self, x: u16, y: u16) -> bool {
         if self.detail_dragging {
-            return;
+            return false;
         }
-        let hit = self.hit_at(x, y);
+        let hit = self.hit_at(x, y).filter(|id| self.menu.is_none() || matches!(id, HitId::MenuItem(_)));
+        let mut moved = false;
         if let Some(menu) = self.menu.as_mut() {
             if let Some(HitId::MenuItem(idx)) = &hit {
                 if let Some(e) = menu.entries.get(*idx) {
                     if e.is_selectable() {
+                        moved |= menu.selected != *idx;
                         menu.selected = *idx;
                         let visible = menu.visible_rows.max(1);
                         if menu.selected < menu.scroll {
@@ -4315,6 +3010,7 @@ impl App {
             if let Some(HitId::PickerItem(idx)) = &hit {
                 if let Some(item) = p.items.get(*idx) {
                     if !item.disabled {
+                        moved |= p.selected != *idx;
                         p.selected = *idx;
                         let h = p.list_height.max(1);
                         if p.selected < p.scroll {
@@ -4378,6 +3074,7 @@ impl App {
             Some(HitId::SettingsRefreshModels) => Some(HitId::SettingsRefreshModels),
             Some(HitId::SettingsClose) => Some(HitId::SettingsClose),
             Some(HitId::InputConfirm) => Some(HitId::InputConfirm),
+            Some(HitId::InputReset) => Some(HitId::InputReset),
             Some(HitId::InputCancel) => Some(HitId::InputCancel),
             Some(HitId::BatchBack) => Some(HitId::BatchBack),
             Some(HitId::BatchItem(i)) => Some(HitId::BatchItem(*i)),
@@ -4388,7 +3085,9 @@ impl App {
             Some(HitId::Toast) => Some(HitId::Toast),
             _ => None,
         };
+        let changed = self.hover != new_hover || moved;
         self.hover = new_hover;
+        changed
     }
 
     fn handle_left_down(&mut self, x: u16, y: u16) {
@@ -4397,8 +3096,11 @@ impl App {
             self.toast = None;
             return;
         }
-        if self.mode == Mode::Commit {
+        if self.mode == Mode::Commit && self.menu.is_none() {
             let hit = self.hit_at(x, y);
+            if self.commit_modal.as_ref().is_some_and(|m| m.submitting || (m.generating && !matches!(hit, Some(HitId::CommitCancel | HitId::CommitAi)))) {
+                return;
+            }
             match hit {
                 Some(HitId::CommitCheck(idx)) => {
                     if let Some(modal) = self.commit_modal.as_ref() {
@@ -4419,13 +3121,23 @@ impl App {
                         self.set_commit_all(&abs, false);
                     }
                 }
+                Some(HitId::CommitAi) if self.commit_modal.as_ref().is_some_and(|m| m.generating) => self.cancel_ai_generation(),
                 Some(HitId::CommitAi) => self.start_ai_commit(),
                 Some(HitId::CommitSubmit) => self.submit_commit_modal(),
                 Some(HitId::CommitCancel) => self.close_commit_modal(),
-                Some(HitId::CommitInput) => {}
+                Some(HitId::CommitInput) => {
+                    if let Some(m) = &mut self.commit_modal { m.files_focused = false; }
+                }
                 _ => {}
             }
             return;
+        }
+        if let Some(HitId::ScrollBar(area)) = self.hit_at(x, y) {
+            if self.menu.is_none() || area == ScrollArea::Menu {
+                self.scroll_drag = Some(area);
+                self.drag_scroll(area, y);
+                return;
+            }
         }
         // 菜单优先
         if self.menu.is_some() {
@@ -4450,30 +3162,8 @@ impl App {
                 }
                 return;
             }
-            let kind = self.menu.as_ref().map(|m| m.kind);
-            if kind == Some(MenuKind::Context) {
-                // 右键菜单外点击：如果是列表行/详情文件/Diff 文件则关闭并打开对应菜单；否则关闭
-                self.menu = None;
-                if self.try_start_detail_drag(x, y) {
-                    return;
-                }
-                match hit {
-                    Some(HitId::ListRow(idx)) | Some(HitId::ListSel(idx)) | Some(HitId::ListFold(idx)) => {
-                        self.move_cursor_to(idx);
-                        self.maybe_load_cursor_remote();
-                        match self.current_row() {
-                            Some(ListRow::Repo { .. }) => self.open_repo_context(idx, x, y),
-                            Some(ListRow::Dir { .. }) => self.open_dir_context(idx, x, y),
-                            _ => {}
-                        }
-                    }
-                    Some(HitId::DetailFile(idx)) => self.open_detail_file_context(idx, x, y),
-                    Some(HitId::DiffFile(idx)) => self.open_diff_file_context(idx, x, y),
-                    _ => {}
-                }
-            } else {
-                self.menu = None;
-            }
+            self.menu = None;
+            self.hover = None;
             return;
         }
         // Picker 优先
@@ -4511,6 +3201,7 @@ impl App {
         // 输入框按钮
         if self.input.is_some() {
             match self.hit_at(x, y) {
+                Some(HitId::InputReset) => self.reset_prompt(),
                 Some(HitId::InputConfirm) => {
                     self.submit_input();
                 }
@@ -4551,12 +3242,6 @@ impl App {
         if self.try_start_detail_drag(x, y) {
             return;
         }
-        // 滚动条拖拽
-        if let Some(HitId::ScrollBar(area)) = self.hit_at(x, y) {
-            self.scroll_drag = Some(area);
-            self.drag_scroll(area, y);
-            return;
-        }
         let hit = self.hit_at(x, y);
         match hit {
             Some(HitId::Toolbar(key)) => {
@@ -4579,14 +3264,9 @@ impl App {
                 }
                 self.maybe_load_cursor_remote();
             }
-            Some(HitId::DetailFile(idx)) => {
-                let Some(ListRow::Repo { repo, .. }) = self.current_row() else { return };
-                if let Some(file) = repo.changes.get(idx) {
-                    self.enter_diff_for(&repo.abs_path, Some(&file.path));
-                }
-            }
+            Some(HitId::DetailFile(idx)) => self.open_detail_diff(idx),
             Some(HitId::DetailCheck(idx)) => {
-                let Some(ListRow::Repo { repo, .. }) = self.current_row() else { return };
+                let Some(repo) = self.current_repo() else { return };
                 if let Some(file) = repo.changes.get(idx) {
                     let abs = repo.abs_path.clone();
                     let path = file.path.clone();
@@ -4594,7 +3274,7 @@ impl App {
                 }
             }
             Some(HitId::DetailAction(key)) => {
-                let Some(ListRow::Repo { repo, .. }) = self.current_row() else { return };
+                let Some(repo) = self.current_repo().cloned() else { return };
                 match key {
                     "commit" => self.open_commit_modal_for(&repo, Mode::List),
                     "all" => {
@@ -4618,7 +3298,7 @@ impl App {
             Some(HitId::DiffBtn(key)) => self.dispatch_diff_button(key),
             Some(HitId::BatchBack) => {
                 self.mode = Mode::List;
-                self.show_toast("已取消", theme::MUTED);
+                self.hover = None;
             }
             Some(HitId::BatchItem(idx)) => {
                 if let Some(def) = actions().get(idx).cloned() {
@@ -4676,10 +3356,16 @@ impl App {
         }
     }
 
+    fn open_detail_diff(&mut self, idx: usize) {
+        let Some(repo) = self.current_repo() else { return };
+        let Some(file) = repo.changes.get(idx) else { return };
+        self.enter_diff_for(&repo.abs_path.clone(), Some(&file.path.clone()));
+    }
+
     fn open_detail_file_context(&mut self, idx: usize, x: u16, y: u16) {
-        let Some(ListRow::Repo { repo, .. }) = self.current_row() else { return };
+        let Some(repo) = self.current_repo() else { return };
         let Some(file) = repo.changes.get(idx).cloned() else { return };
-        self.open_file_context(repo, file, false, x, y);
+        self.open_file_context(repo.clone(), file, false, x, y);
     }
 
     fn open_diff_file_context(&mut self, idx: usize, x: u16, y: u16) {
@@ -4795,16 +3481,14 @@ impl App {
                     self.open_detail_file_context(idx, x, y);
                 }
             }
-            Some(HitId::DiffFile(idx)) => {
-                if self.mode == Mode::Diff {
-                    self.open_diff_file_context(idx, x, y);
-                }
+            Some(HitId::DiffFile(idx) | HitId::DiffCheck(idx)) if self.mode == Mode::Diff => {
+                self.open_diff_file_context(idx, x, y);
             }
             _ => {}
         }
     }
 
-    fn handle_scroll(&mut self, _x: u16, _y: u16, delta: isize) {
+    fn handle_scroll(&mut self, x: u16, y: u16, delta: isize) {
         if self.menu.is_some() {
             let dir = if delta < 0 { -1 } else { 1 };
             self.menu_move(dir);
@@ -4827,14 +3511,26 @@ impl App {
                 let next = (self.list_scroll as isize + delta).clamp(0, max as isize) as usize;
                 self.list_scroll = next;
             }
-            Mode::Diff => self.diff_scroll_by(delta),
+            Mode::Diff => {
+                if let Some(d) = self.diff.as_mut().filter(|d| d.files_view.contains((x, y).into())) {
+                    d.file_scroll = d.file_scroll.saturating_add_signed(delta).min(d.max_file_scroll());
+                } else {
+                    self.diff_scroll_by(delta);
+                }
+            }
             Mode::Result => self.result_scroll_by(delta),
+            Mode::Confirm => {
+                if let Some(c) = self.confirm.as_mut() {
+                    c.scroll = c.scroll.saturating_add_signed(delta).min(c.max_scroll);
+                }
+            }
             Mode::Help => self.help_scroll_by(delta),
             Mode::Commit => {
                 if let Some(modal) = self.commit_modal.as_mut() {
-                    let max = modal.files.len().saturating_sub(5);
-                    let next = (modal.file_scroll as isize + delta).clamp(0, max as isize) as usize;
-                    modal.file_scroll = next;
+                    let h = modal.file_view_h.max(1);
+                    let max = modal.files.len().saturating_sub(h);
+                    modal.file_scroll = (modal.file_scroll as isize + delta).clamp(0, max as isize) as usize;
+                    modal.file_cursor = modal.file_cursor.clamp(modal.file_scroll, modal.file_scroll + h - 1);
                 }
             }
             Mode::Batch => {
@@ -4844,7 +3540,7 @@ impl App {
                 } else if delta > 0 && self.batch.selected + 1 < total {
                     self.batch.selected += 1;
                 }
-                self.ensure_batch_visible(total);
+                self.batch.ensure_visible(total);
             }
             Mode::Settings => {
                 let len = SettingField::ALL.len() as isize;
@@ -4877,8 +3573,18 @@ impl App {
         let rel = y.saturating_sub(track.y).min(track.height - 1) as f32;
         let ratio = rel / (track.height - 1) as f32;
         match area {
+            ScrollArea::Confirm => {
+                if let Some(c) = self.confirm.as_mut() {
+                    c.scroll = (ratio * c.max_scroll as f32).round() as usize;
+                }
+            }
             ScrollArea::List => {
                 self.list_scroll = (ratio * self.list_max_scroll as f32).round() as usize;
+            }
+            ScrollArea::DiffFiles => {
+                if let Some(d) = self.diff.as_mut() {
+                    d.file_scroll = (ratio * d.max_file_scroll() as f32).round() as usize;
+                }
             }
             ScrollArea::Diff => {
                 let next = (ratio * self.diff_max_scroll as f32).round() as usize;
@@ -4904,12 +3610,14 @@ impl App {
                 if let Some(p) = self.picker.as_mut() {
                     let max_scroll = p.scroll_max;
                     p.scroll = (ratio * max_scroll as f32).round() as usize;
+                    p.selected = p.selected.clamp(p.scroll, p.scroll + p.list_height.saturating_sub(1));
                 }
             }
             ScrollArea::Menu => {
                 if let Some(m) = self.menu.as_mut() {
                     let max_scroll = m.entries.len().saturating_sub(m.visible_rows.max(1));
                     m.scroll = (ratio * max_scroll as f32).round() as usize;
+                    m.selected = m.selected.clamp(m.scroll, m.scroll + m.visible_rows.saturating_sub(1));
                 }
             }
             ScrollArea::Settings => {
@@ -4928,49 +3636,13 @@ impl App {
         }
     }
 
-    fn handle_picker_button(&mut self, id: &str) {
-        match id {
-            "refresh" => self.picker_refresh(),
-            "manual" => self.picker_manual_input(),
-            "cancel" => self.picker_cancel(),
-            "more" => self.picker_load_more(),
-            _ => {}
-        }
-    }
-
-    fn dispatch_diff_button(&mut self, key: &str) {
-        match key {
-            "back" => self.close_diff(),
-            "prev" => self.diff_move_file(-1),
-            "next" => self.diff_move_file(1),
-            "pgup" => self.diff_scroll_by(-((self.diff_view_h as isize * 85) / 100).max(1)),
-            "pgdn" => self.diff_scroll_by(((self.diff_view_h as isize * 85) / 100).max(1)),
-            "top" => self.diff_scroll_by(-(self.diff_max_scroll as isize)),
-            "bottom" => self.diff_scroll_by(self.diff_max_scroll as isize),
-            "all" => self.toggle_diff_all_checks(),
-            "commit" => self.open_commit_modal_diff(),
-            "more" => self.open_overflow_popup(),
-            _ => {}
-        }
-    }
-
-    fn open_overflow_popup_for_diff(&mut self) {
-        self.open_overflow_popup();
-    }
-
     fn dispatch_result_button(&mut self, key: &str) {
         match key {
             "pgup" => self.result_scroll_by(-15),
             "pgdn" => self.result_scroll_by(15),
             "top" => self.result_scroll_by(-(self.result_max_scroll as isize)),
             "bottom" => self.result_scroll_by(self.result_max_scroll as isize),
-            "back" => {
-                self.mode = Mode::List;
-                self.result_sel = None;
-                self.result_lines.clear();
-                self.result_view = None;
-                self.hover = None;
-            }
+            "back" => self.close_result(),
             "more" => self.open_overflow_popup(),
             _ => {}
         }
@@ -4994,398 +3666,8 @@ impl App {
         }
     }
 
-    // ---------- 提交选择、提交弹窗、AI 生成 ----------
-
     fn repo_by_abs(&self, abs: &str) -> Option<RepoInfo> {
         self.store.repos.iter().find(|r| r.abs_path == abs).cloned()
-    }
-
-    fn commit_paths_default(repo: &RepoInfo) -> BTreeSet<String> {
-        repo.changes.iter().map(|f| f.path.clone()).collect()
-    }
-
-    fn ensure_commit_entry(&mut self, repo: &RepoInfo) {
-        if repo.changes.is_empty() {
-            self.commit_selection.remove(&repo.abs_path);
-            return;
-        }
-        let paths = Self::commit_paths_default(repo);
-        self.commit_selection
-            .entry(repo.abs_path.clone())
-            .or_insert(paths);
-    }
-
-    pub fn is_commit_file_selected(&self, repo_abs: &str, path: &str) -> bool {
-        match self.commit_selection.get(repo_abs) {
-            Some(set) => set.contains(path),
-            None => true,
-        }
-    }
-
-    pub fn commit_selected_paths_for(&self, repo_abs: &str, changes: &[ChangedFile]) -> Vec<String> {
-        match self.commit_selection.get(repo_abs) {
-            Some(set) => changes
-                .iter()
-                .filter(|f| set.contains(&f.path))
-                .map(|f| f.path.clone())
-                .collect(),
-            None => changes.iter().map(|f| f.path.clone()).collect(),
-        }
-    }
-
-    pub fn commit_all_selected_for(&self, repo_abs: &str, changes: &[ChangedFile]) -> bool {
-        !changes.is_empty() && self.commit_selected_paths_for(repo_abs, changes).len() == changes.len()
-    }
-
-    fn toggle_commit_file(&mut self, repo_abs: &str, path: &str) {
-        if let Some(repo) = self.repo_by_abs(repo_abs) {
-            self.ensure_commit_entry(&repo);
-        }
-        if let Some(set) = self.commit_selection.get_mut(repo_abs) {
-            if !set.remove(path) {
-                set.insert(path.to_string());
-            }
-        }
-    }
-
-    fn set_commit_all(&mut self, repo_abs: &str, select: bool) {
-        if let Some(repo) = self.repo_by_abs(repo_abs) {
-            if select {
-                let paths = Self::commit_paths_default(&repo);
-                self.commit_selection.insert(repo_abs.to_string(), paths);
-            } else {
-                self.commit_selection
-                    .insert(repo_abs.to_string(), BTreeSet::new());
-            }
-        } else if let Some(modal) = self.commit_modal.as_ref() {
-            if select {
-                let paths: BTreeSet<String> = modal.files.iter().map(|f| f.path.clone()).collect();
-                self.commit_selection.insert(repo_abs.to_string(), paths);
-            } else {
-                self.commit_selection
-                    .insert(repo_abs.to_string(), BTreeSet::new());
-            }
-        }
-    }
-
-    fn prune_commit_selections(&mut self) {
-        let snapshot: Vec<(String, Vec<String>)> = self
-            .store
-            .repos
-            .iter()
-            .map(|r| (r.abs_path.clone(), r.changes.iter().map(|f| f.path.clone()).collect()))
-            .collect();
-        for (abs, paths) in snapshot {
-            if paths.is_empty() {
-                self.commit_selection.remove(&abs);
-            } else if let Some(set) = self.commit_selection.get_mut(&abs) {
-                let keep: HashSet<&String> = paths.iter().collect();
-                set.retain(|p| keep.contains(p));
-            }
-        }
-    }
-
-    fn open_commit_modal_for(&mut self, repo: &RepoInfo, return_mode: Mode) {
-        if repo.changes.is_empty() {
-            self.show_toast("工作区干净，没有可提交的文件", theme::MUTED);
-            return;
-        }
-        self.ensure_commit_entry(repo);
-        let selected = self.commit_selected_paths_for(&repo.abs_path, &repo.changes);
-        if selected.is_empty() {
-            self.show_toast("请先勾选至少一个要提交的文件", theme::YELLOW);
-            return;
-        }
-        self.mode = Mode::Commit;
-        self.hover = None;
-        self.menu = None;
-        self.picker = None;
-        self.input = None;
-        self.toast = None;
-        self.commit_modal = Some(CommitModal {
-            repo_abs: repo.abs_path.clone(),
-            repo_path: repo.path.clone(),
-            files: repo.changes.clone(),
-            message: String::new(),
-            cursor: 0,
-            error: None,
-            submitting: false,
-            generating: false,
-            gen_started: None,
-            gen_seq: 0,
-            gen_cancel: None,
-            return_mode,
-            box_rect: Rect::default(),
-            msg_rect: Rect::default(),
-            file_scroll: 0,
-            file_view_h: 6,
-        });
-    }
-
-    fn open_commit_modal_current(&mut self) {
-        let Some(ListRow::Repo { repo, .. }) = self.current_row() else {
-            self.show_toast("请选中一个仓库", theme::MUTED);
-            return;
-        };
-        self.open_commit_modal_for(&repo, Mode::List);
-    }
-
-    fn open_commit_modal_diff(&mut self) {
-        let Some(diff) = self.diff.as_ref() else { return };
-        let repo = diff.repo.clone();
-        self.open_commit_modal_for(&repo, Mode::Diff);
-    }
-
-    fn cancel_ai_generation(&mut self) {
-        if let Some(modal) = self.commit_modal.as_mut() {
-            if let Some(flag) = modal.gen_cancel.take() {
-                flag.store(true, Ordering::SeqCst);
-            }
-            modal.generating = false;
-            modal.gen_started = None;
-            modal.gen_seq += 1;
-        }
-    }
-
-    fn close_commit_modal(&mut self) {
-        self.cancel_ai_generation();
-        let Some(modal) = self.commit_modal.take() else { return };
-        self.mode = match modal.return_mode {
-            Mode::Diff => Mode::Diff,
-            _ => Mode::List,
-        };
-        self.hover = None;
-    }
-
-    fn start_ai_commit(&mut self) {
-        let Some((repo_abs, repo_path, files, busy)) = self.commit_modal.as_ref().map(|m| {
-            (m.repo_abs.clone(), m.repo_path.clone(), m.files.clone(), m.generating || m.submitting)
-        }) else { return };
-        if busy {
-            return;
-        }
-        let selected: Vec<ChangedFile> = files
-            .iter()
-            .filter(|f| self.is_commit_file_selected(&repo_abs, &f.path))
-            .cloned()
-            .collect();
-        if selected.is_empty() {
-            if let Some(modal) = self.commit_modal.as_mut() {
-                modal.error = Some("请先勾选至少一个文件再生成提交信息".to_string());
-            }
-            return;
-        }
-        let Some(modal) = self.commit_modal.as_mut() else { return };
-        modal.gen_seq += 1;
-        let seq = modal.gen_seq;
-        let cancel = Arc::new(AtomicBool::new(false));
-        modal.gen_cancel = Some(cancel.clone());
-        modal.generating = true;
-        modal.gen_started = Some(Instant::now());
-        modal.error = None;
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let tx = self.tx.clone();
-        let cfg = acp::AcpConfig {
-            command: self.config.effective_acp_command(),
-            timeout_secs: self.config.effective_acp_timeout(),
-            model: self.config.acp_model.clone(),
-        };
-        std::thread::spawn(move || {
-            let result = acp::generate_commit_message(&cwd, &repo_path, &repo_abs, &selected, cancel, &cfg);
-            let _ = tx.send(AppEvent::CommitAi { seq, result });
-        });
-    }
-
-    fn submit_commit_modal(&mut self) {
-        let Some((message, repo_abs, repo_path, files, busy)) = self.commit_modal.as_ref().map(|m| {
-            (m.message.trim().to_string(), m.repo_abs.clone(), m.repo_path.clone(), m.files.clone(), m.submitting || m.generating)
-        }) else { return };
-        if busy {
-            return;
-        }
-        if message.is_empty() {
-            if let Some(modal) = self.commit_modal.as_mut() {
-                modal.error = Some("提交信息不能为空".to_string());
-            }
-            return;
-        }
-        let paths = self.commit_selected_paths_for(&repo_abs, &files);
-        if paths.is_empty() {
-            if let Some(modal) = self.commit_modal.as_mut() {
-                modal.error = Some("请至少勾选一个文件".to_string());
-            }
-            return;
-        }
-        let all_files = self.commit_all_selected_for(&repo_abs, &files);
-        let Some(modal) = self.commit_modal.as_mut() else { return };
-        modal.submitting = true;
-        modal.error = None;
-        let tx = self.tx.clone();
-        let abs_for_thread = repo_abs.clone();
-        std::thread::spawn(move || {
-            let result = commit_selected(&abs_for_thread, &paths, &message, all_files);
-            let _ = tx.send(AppEvent::CommitDone {
-                repo_abs: abs_for_thread,
-                result,
-            });
-        });
-        let _ = repo_path;
-    }
-
-    fn handle_commit_key(&mut self, key: KeyEvent) {
-        if self.commit_modal.is_none() {
-            return;
-        }
-        if key.code == KeyCode::Esc {
-            self.close_commit_modal();
-            return;
-        }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && matches!(key.code, KeyCode::Char('g') | KeyCode::Char('G')) {
-            let generating = self.commit_modal.as_ref().map(|m| m.generating).unwrap_or(false);
-            if generating {
-                self.cancel_ai_generation();
-                self.show_toast("已取消 AI 生成", theme::MUTED);
-            } else {
-                self.start_ai_commit();
-            }
-            return;
-        }
-        if ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
-            self.submit_commit_modal();
-            return;
-        }
-        let submitting = self.commit_modal.as_ref().map(|m| m.submitting).unwrap_or(false);
-        if submitting {
-            return;
-        }
-        let generating = self.commit_modal.as_ref().map(|m| m.generating).unwrap_or(false);
-        if generating {
-            return;
-        }
-        match key.code {
-            KeyCode::Enter | KeyCode::Char('\n') => {
-                if let Some(modal) = self.commit_modal.as_mut() {
-                    let byte_idx = char_to_byte(&modal.message, modal.cursor);
-                    modal.message.insert(byte_idx, '\n');
-                    modal.cursor += 1;
-                    modal.error = None;
-                }
-            }
-            KeyCode::Backspace => {
-                if let Some(modal) = self.commit_modal.as_mut() {
-                    if modal.cursor > 0 {
-                        let byte_idx = char_to_byte(&modal.message, modal.cursor - 1);
-                        let ch_len = modal.message[byte_idx..]
-                            .chars()
-                            .next()
-                            .map(|c| c.len_utf8())
-                            .unwrap_or(0);
-                        modal.message.replace_range(byte_idx..byte_idx + ch_len, "");
-                        modal.cursor -= 1;
-                        modal.error = None;
-                    }
-                }
-            }
-            KeyCode::Delete => {
-                if let Some(modal) = self.commit_modal.as_mut() {
-                    let count = modal.message.chars().count();
-                    if modal.cursor < count {
-                        let byte_idx = char_to_byte(&modal.message, modal.cursor);
-                        let ch_len = modal.message[byte_idx..]
-                            .chars()
-                            .next()
-                            .map(|c| c.len_utf8())
-                            .unwrap_or(0);
-                        modal.message.replace_range(byte_idx..byte_idx + ch_len, "");
-                        modal.error = None;
-                    }
-                }
-            }
-            KeyCode::Left => {
-                if let Some(modal) = self.commit_modal.as_mut() {
-                    modal.cursor = modal.cursor.saturating_sub(1);
-                }
-            }
-            KeyCode::Right => {
-                if let Some(modal) = self.commit_modal.as_mut() {
-                    let count = modal.message.chars().count();
-                    if modal.cursor < count {
-                        modal.cursor += 1;
-                    }
-                }
-            }
-            KeyCode::Home => {
-                if let Some(modal) = self.commit_modal.as_mut() {
-                    let chars: Vec<char> = modal.message.chars().collect();
-                    let mut i = modal.cursor.min(chars.len());
-                    while i > 0 && chars[i - 1] != '\n' {
-                        i -= 1;
-                    }
-                    modal.cursor = i;
-                }
-            }
-            KeyCode::End => {
-                if let Some(modal) = self.commit_modal.as_mut() {
-                    let chars: Vec<char> = modal.message.chars().collect();
-                    let mut i = modal.cursor.min(chars.len());
-                    while i < chars.len() && chars[i] != '\n' {
-                        i += 1;
-                    }
-                    modal.cursor = i;
-                }
-            }
-            KeyCode::Up | KeyCode::Down => {
-                if let Some(modal) = self.commit_modal.as_mut() {
-                    let chars: Vec<char> = modal.message.chars().collect();
-                    let cur = modal.cursor.min(chars.len());
-                    let line_start = chars[..cur]
-                        .iter()
-                        .rposition(|c| *c == '\n')
-                        .map(|i| i + 1)
-                        .unwrap_or(0);
-                    let col = cur - line_start;
-                    if key.code == KeyCode::Up {
-                        if line_start > 0 {
-                            let prev_end = line_start - 1;
-                            let prev_start = chars[..prev_end]
-                                .iter()
-                                .rposition(|c| *c == '\n')
-                                .map(|i| i + 1)
-                                .unwrap_or(0);
-                            modal.cursor = (prev_start + col).min(prev_end);
-                        }
-                    } else {
-                        let next_start = chars[cur..]
-                            .iter()
-                            .position(|c| *c == '\n')
-                            .map(|i| cur + i + 1);
-                        if let Some(ns) = next_start {
-                            let next_end = chars[ns..]
-                                .iter()
-                                .position(|c| *c == '\n')
-                                .map(|i| ns + i)
-                                .unwrap_or(chars.len());
-                            modal.cursor = (ns + col).min(next_end);
-                        }
-                    }
-                }
-            }
-            KeyCode::Char(c) => {
-                if key.modifiers.contains(KeyModifiers::CONTROL)
-                    || key.modifiers.contains(KeyModifiers::ALT)
-                {
-                    return;
-                }
-                if let Some(modal) = self.commit_modal.as_mut() {
-                    let byte_idx = char_to_byte(&modal.message, modal.cursor);
-                    modal.message.insert(byte_idx, c);
-                    modal.cursor += 1;
-                    modal.error = None;
-                }
-            }
-            _ => {}
-        }
     }
 
     // ---------- Diff / Result / Help 文本选择与复制 ----------
@@ -5564,8 +3846,6 @@ impl App {
             box_rect: Rect::default(),
             visible_rows: 8,
             ctx: None,
-            pointer_x: x,
-            pointer_y: y,
         });
         self.hover = None;
     }
@@ -5635,21 +3915,7 @@ impl App {
         }
     }
 
-    fn toggle_diff_file_check(&mut self, idx: usize) {
-        let Some(diff) = self.diff.as_ref() else { return };
-        let Some(file) = diff.files.get(idx) else { return };
-        let abs = diff.repo.abs_path.clone();
-        let path = file.path.clone();
-        self.toggle_commit_file(&abs, &path);
-    }
 
-    fn toggle_diff_all_checks(&mut self) {
-        let Some(diff) = self.diff.as_ref() else { return };
-        let abs = diff.repo.abs_path.clone();
-        let files = diff.files.clone();
-        let all = self.commit_all_selected_for(&abs, &files);
-        self.set_commit_all(&abs, !all);
-    }
 }
 
 fn sel_range(sel: Option<DetailSelection>) -> Option<(usize, usize, usize, usize)> {
@@ -5691,8 +3957,7 @@ fn sel_text(lines: &[String], sel: Option<DetailSelection>) -> Option<String> {
         return None;
     }
     let mut out: Vec<String> = Vec::new();
-    for i in sl..=last {
-        let line = &lines[i];
+    for (i, line) in lines.iter().enumerate().take(last + 1).skip(sl) {
         let start = if i == sl { sc } else { 0 };
         let end = if i == el { ec + 1 } else { usize::MAX };
         let mut col = 0usize;
@@ -5843,6 +4108,22 @@ fn complete_dir_input(current_root: &str, raw: &str) -> Option<String> {
     Some(result)
 }
 
+fn line_cursor(value: &str, cursor: usize, key: KeyCode) -> usize {
+    let before = &value[..char_to_byte(value, cursor)];
+    let col = before.rsplit('\n').next().unwrap_or_default().chars().count();
+    let start = cursor - col;
+    let after = &value[before.len()..];
+    let mut lines = after.split('\n');
+    let end = cursor + lines.next().unwrap_or_default().chars().count();
+    match key {
+        KeyCode::Home => start,
+        KeyCode::End => end,
+        KeyCode::Up => before.rsplit('\n').nth(1).map_or(cursor, |line| start - 1 - line.chars().count().saturating_sub(col)),
+        KeyCode::Down => lines.next().map_or(cursor, |line| end + 1 + line.chars().count().min(col)),
+        _ => cursor,
+    }
+}
+
 fn char_to_byte(s: &str, char_idx: usize) -> usize {
     s.char_indices()
         .nth(char_idx)
@@ -5853,3 +4134,6 @@ fn char_to_byte(s: &str, char_idx: usize) -> usize {
 fn rect_contains(r: Rect, x: u16, y: u16) -> bool {
     x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
 }
+
+#[cfg(test)]
+mod tests;

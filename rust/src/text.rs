@@ -4,6 +4,29 @@ pub fn display_width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
 
+/// 输入光标按字符索引移动，窗口按终端列宽裁剪并为光标留一列。
+pub fn input_window(line: &str, cursor: usize, width: usize) -> (&str, usize) {
+    if width == 0 { return ("", 0); }
+    let at = line.char_indices().nth(cursor).map_or(line.len(), |(i, _)| i);
+    let mut start = at;
+    let mut col = 0;
+    for (i, ch) in line[..at].char_indices().rev() {
+        let w = ch.width().unwrap_or(0);
+        if col + w >= width { break; }
+        col += w;
+        start = i;
+    }
+    let mut end = at;
+    let mut remaining = width - col;
+    for ch in line[at..].chars() {
+        let w = ch.width().unwrap_or(0);
+        if w > remaining { break; }
+        remaining -= w;
+        end += ch.len_utf8();
+    }
+    (&line[start..end], col)
+}
+
 /// 按显示宽度截断，超宽时末尾加 `…`。
 pub fn truncate(s: &str, max: usize) -> String {
     if max == 0 {
@@ -103,4 +126,18 @@ pub fn wrap_text(s: &str, max: usize) -> Vec<String> {
         lines.push(String::new());
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::input_window;
+
+    #[test]
+    fn input_scroll_uses_columns() {
+        assert_eq!(input_window("修改分支A", 5, 6), ("分支A", 5));
+        assert_eq!(input_window("修改分支A", 3, 6), ("改分支", 4));
+        assert_eq!(input_window("中文", 1, 1), ("", 0));
+        assert_eq!(input_window("abc", 2, 0), ("", 0));
+        assert_eq!(input_window("ab", 99, 2), ("b", 1));
+    }
 }

@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::discover::DiscoverOptions;
-use crate::git::read_repo_status;
 use crate::types::{ListRow, RepoInfo, SortField, SortState};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -13,77 +12,16 @@ pub struct StoreStats {
 }
 
 fn compare_repos(a: &RepoInfo, b: &RepoInfo, field: SortField, desc: bool) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let dir = if desc { Ordering::Greater } else { Ordering::Less };
-    let cmp_dir = |c: std::cmp::Ordering| -> std::cmp::Ordering {
-        if c == Ordering::Equal {
-            Ordering::Equal
-        } else if desc {
-            c.reverse()
-        } else {
-            c
-        }
-    };
-    let _ = dir;
-    match field {
+    let order = match field {
         SortField::Path => a.path.cmp(&b.path),
-        SortField::Status => {
-            let da = a.is_dirty_or_error() as i32;
-            let db = b.is_dirty_or_error() as i32;
-            if da != db {
-                return cmp_dir(da.cmp(&db));
-            }
-            let ca = a.change_total() as i64;
-            let cb = b.change_total() as i64;
-            if ca != cb {
-                return cmp_dir(ca.cmp(&cb));
-            }
-            a.path.cmp(&b.path)
-        }
-        SortField::Changes => {
-            let ca = a.change_total() as i64;
-            let cb = b.change_total() as i64;
-            if ca != cb {
-                return cmp_dir(ca.cmp(&cb));
-            }
-            a.path.cmp(&b.path)
-        }
-        SortField::Behind => {
-            if a.behind != b.behind {
-                return cmp_dir(a.behind.cmp(&b.behind));
-            }
-            if a.ahead != b.ahead {
-                return cmp_dir(a.ahead.cmp(&b.ahead));
-            }
-            a.path.cmp(&b.path)
-        }
-        SortField::Ahead => {
-            if a.ahead != b.ahead {
-                return cmp_dir(a.ahead.cmp(&b.ahead));
-            }
-            if a.behind != b.behind {
-                return cmp_dir(a.behind.cmp(&b.behind));
-            }
-            a.path.cmp(&b.path)
-        }
-        SortField::Recent => {
-            if a.last_commit_ts != b.last_commit_ts {
-                return cmp_dir(a.last_commit_ts.cmp(&b.last_commit_ts));
-            }
-            a.path.cmp(&b.path)
-        }
-    }
-}
-
-fn dir_metric(field: SortField, repos: &[RepoInfo]) -> i64 {
-    match field {
-        SortField::Status => repos.iter().filter(|r| r.is_dirty_or_error()).count() as i64,
-        SortField::Changes => repos.iter().map(|r| r.change_total() as i64).sum(),
-        SortField::Behind => repos.iter().map(|r| r.behind as i64).max().unwrap_or(0),
-        SortField::Ahead => repos.iter().map(|r| r.ahead as i64).max().unwrap_or(0),
-        SortField::Recent => repos.iter().map(|r| r.last_commit_ts).max().unwrap_or(0),
-        SortField::Path => 0,
-    }
+        SortField::Status => a.is_dirty_or_error().cmp(&b.is_dirty_or_error())
+            .then_with(|| a.change_total().cmp(&b.change_total())),
+        SortField::Changes => a.change_total().cmp(&b.change_total()),
+        SortField::Behind => (a.behind, a.ahead).cmp(&(b.behind, b.ahead)),
+        SortField::Ahead => (a.ahead, a.behind).cmp(&(b.ahead, b.behind)),
+        SortField::Recent => a.last_commit_ts.cmp(&b.last_commit_ts),
+    };
+    (if desc { order.reverse() } else { order }).then_with(|| a.path.cmp(&b.path))
 }
 
 fn collect_dir_paths(repos: &[RepoInfo]) -> HashSet<String> {
@@ -107,7 +45,6 @@ pub struct RepoStore {
     pub sort: SortState,
     pub dirty_only: bool,
     collapsed: HashSet<String>,
-    pub pending_remote: HashSet<String>,
 }
 
 impl RepoStore {
@@ -125,7 +62,6 @@ impl RepoStore {
             },
             dirty_only: false,
             collapsed: HashSet::new(),
-            pending_remote: HashSet::new(),
         }
     }
 
@@ -135,23 +71,6 @@ impl RepoStore {
         self.selection.retain(|k| existing.contains(k));
         let valid_dirs = collect_dir_paths(&self.repos);
         self.collapsed.retain(|d| valid_dirs.contains(d));
-    }
-
-    pub fn refresh_targets(&mut self, abs_paths: &[String]) -> usize {
-        let root = self.root.clone();
-        let mut count = 0;
-        for repo in self.repos.iter_mut() {
-            if abs_paths.iter().any(|p| p == &repo.abs_path) {
-                let fresh = read_repo_status(&root, &repo.abs_path);
-                let remote = repo.remote.clone();
-                let remote_loaded = repo.remote_loaded;
-                *repo = fresh;
-                repo.remote = remote;
-                repo.remote_loaded = remote_loaded;
-                count += 1;
-            }
-        }
-        count
     }
 
     pub fn set_filter(&mut self, query: &str) {
@@ -242,36 +161,24 @@ impl RepoStore {
         }
     }
 
-    pub fn visible_repos(&self) -> Vec<RepoInfo> {
+    fn visible_repos(&self) -> impl Iterator<Item = (usize, &RepoInfo)> {
         let tokens: Vec<&str> = self.filter.split_whitespace().collect();
-        let mut base: Vec<RepoInfo> = self
-            .repos
-            .iter()
-            .filter(|repo| {
-                if self.dirty_only && !repo.is_dirty_or_error() {
+        self.repos.iter().enumerate().filter(move |(_, repo)| {
+            if self.dirty_only && !repo.is_dirty_or_error() {
+                return false;
+            }
+            if let Some(scope) = &self.dir_scope {
+                if !repo.path.strip_prefix(scope).is_some_and(|tail| tail.is_empty() || tail.starts_with('/')) {
                     return false;
                 }
-                if let Some(scope) = &self.dir_scope {
-                    if !(repo.path == *scope || repo.path.starts_with(&format!("{}/", scope))) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .cloned()
-            .collect();
-        if tokens.is_empty() {
-            return base;
-        }
-        base.retain(|repo| {
-            let haystack = format!(
+            }
+            let search = std::cell::LazyCell::new(|| format!(
                 "{} {} {} {} {} {}",
                 repo.path, repo.name, repo.branch, repo.group, repo.upstream, repo.last_commit
-            )
-            .to_lowercase();
+            ).to_lowercase());
             for token in &tokens {
                 if token.len() > 1 && token.starts_with('-') {
-                    if haystack.contains(&token[1..]) {
+                    if search.contains(&token[1..]) {
                         return false;
                     }
                     continue;
@@ -296,131 +203,90 @@ impl RepoStore {
                         continue;
                     }
                 }
-                if !haystack.contains(*token) {
+                if !search.contains(*token) {
                     return false;
                 }
             }
             true
-        });
-        base
+        })
     }
 
     pub fn build_rows(&self) -> Vec<ListRow> {
         #[derive(Default)]
-        struct DirNode {
-            dirs: Vec<(String, DirNode)>,
-            repos: Vec<RepoInfo>,
+        struct DirNode<'a> {
+            dirs: HashMap<&'a str, DirNode<'a>>,
+            direct: Vec<usize>,
+            members: Vec<usize>,
+            dirty: usize,
+            metric: i64,
         }
-        fn find_or_insert<'a>(node: &'a mut DirNode, name: &str) -> &'a mut DirNode {
-            if let Some(pos) = node.dirs.iter().position(|(n, _)| n == name) {
-                return &mut node.dirs[pos].1;
-            }
-            node.dirs.push((name.to_string(), DirNode::default()));
-            let last = node.dirs.len() - 1;
-            &mut node.dirs[last].1
-        }
-        let visible = self.visible_repos();
-        let filter_active = self.filter_active();
         let mut root = DirNode::default();
-        for repo in visible {
-            let parts: Vec<&str> = repo.path.split('/').collect();
+        for (idx, repo) in self.visible_repos() {
             let mut node = &mut root;
-            for part in parts.iter().take(parts.len().saturating_sub(1)) {
-                node = find_or_insert(node, part);
+            if let Some((parent, _)) = repo.path.rsplit_once('/') {
+                for part in parent.split('/') {
+                    node = node.dirs.entry(part).or_default();
+                    node.members.push(idx);
+                    node.dirty += usize::from(repo.is_dirty_or_error());
+                    node.metric = match self.sort.field {
+                        SortField::Path => 0,
+                        SortField::Status => node.dirty as i64,
+                        SortField::Changes => node.metric + repo.change_total() as i64,
+                        SortField::Behind => node.metric.max(repo.behind as i64),
+                        SortField::Ahead => node.metric.max(repo.ahead as i64),
+                        SortField::Recent => node.metric.max(repo.last_commit_ts),
+                    };
+                }
             }
-            node.repos.push(repo);
-        }
-        let field = self.sort.field;
-        let desc = self.sort.desc;
-        let mut rows: Vec<ListRow> = Vec::new();
-        fn gather(node: &DirNode, out: &mut Vec<RepoInfo>) {
-            for repo in &node.repos {
-                out.push(repo.clone());
-            }
-            for (_, sub) in &node.dirs {
-                gather(sub, out);
-            }
+            node.direct.push(idx);
         }
         fn emit(
-            node: &DirNode,
+            store: &RepoStore,
+            node: DirNode,
             parent: &str,
             depth: usize,
             rows: &mut Vec<ListRow>,
-            collapsed: &HashSet<String>,
-            filter_active: bool,
-            field: SortField,
-            desc: bool,
         ) {
-            let mut children: Vec<(String, Vec<RepoInfo>, &DirNode)> = node
-                .dirs
-                .iter()
-                .map(|(name, child)| {
-                    let mut repos = Vec::new();
-                    gather(child, &mut repos);
-                    (name.clone(), repos, child)
-                })
-                .collect();
+            let SortState { field, desc } = store.sort;
+            let mut children: Vec<_> = node.dirs.into_iter().collect();
             children.sort_by(|a, b| {
-                if field != SortField::Path {
-                    let diff = dir_metric(field, &b.1) - dir_metric(field, &a.1);
-                    if diff != 0 {
-                        return if desc {
-                            diff.cmp(&0)
-                        } else {
-                            (0 - diff).cmp(&0)
-                        };
-                    }
-                }
-                a.0.cmp(&b.0)
+                let order = if field == SortField::Path { a.0.cmp(b.0) } else { a.1.metric.cmp(&b.1.metric) };
+                (if desc { order.reverse() } else { order }).then_with(|| a.0.cmp(b.0))
             });
-            for (name, repos, child) in children {
+            for (name, mut child) in children {
                 let dir = if parent.is_empty() {
-                    name.clone()
+                    name.to_owned()
                 } else {
                     format!("{}/{}", parent, name)
                 };
-                let is_collapsed = !filter_active && collapsed.contains(&dir);
+                let is_collapsed = !store.filter_active() && store.collapsed.contains(&dir);
                 rows.push(ListRow::Dir {
                     key: format!("dir:{}", dir),
                     dir: dir.clone(),
-                    label: name,
+                    label: name.to_owned(),
                     depth,
                     collapsed: is_collapsed,
-                    repos,
+                    repos: std::mem::take(&mut child.members).into(),
+                    dirty: child.dirty,
                 });
                 if !is_collapsed {
-                    emit(
-                        child,
-                        &dir,
-                        depth + 1,
-                        rows,
-                        collapsed,
-                        filter_active,
-                        field,
-                        desc,
-                    );
+                    emit(store, child, &dir, depth + 1, rows);
                 }
             }
-            let mut repos = node.repos.clone();
-            repos.sort_by(|a, b| compare_repos(a, b, field, desc));
-            for repo in repos {
+            let mut repos = node.direct;
+            repos.sort_by(|&a, &b| compare_repos(&store.repos[a], &store.repos[b], field, desc));
+            for index in repos {
+                let repo = &store.repos[index];
                 rows.push(ListRow::Repo {
                     key: format!("repo:{}", repo.abs_path),
-                    repo,
+                    index,
+                    path: repo.path.clone(),
                     depth,
                 });
             }
         }
-        emit(
-            &root,
-            "",
-            0,
-            &mut rows,
-            &self.collapsed,
-            filter_active,
-            field,
-            desc,
-        );
+        let mut rows = Vec::new();
+        emit(self, root, "", 0, &mut rows);
         rows
     }
 
@@ -428,7 +294,7 @@ impl RepoStore {
         let keys: HashSet<&str> = rows.iter().map(|r| r.key()).collect();
         let path = match row {
             ListRow::Dir { dir, .. } => dir.clone(),
-            ListRow::Repo { repo, .. } => repo.path.clone(),
+            ListRow::Repo { path, .. } => path.clone(),
         };
         let parts: Vec<&str> = path.split('/').collect();
         let mut candidates: Vec<String> = Vec::new();
@@ -445,52 +311,51 @@ impl RepoStore {
         candidates.into_iter().find(|k| keys.contains(k.as_str()))
     }
 
-    pub fn toggle_select(&mut self, abs_path: &str) {
-        if self.selection.contains(abs_path) {
-            self.selection.remove(abs_path);
-        } else {
-            self.selection.insert(abs_path.to_string());
-        }
+    pub fn toggle_select(&mut self, index: usize) {
+        self.toggle_indices(&[index]);
+    }
+
+    pub fn toggle_indices(&mut self, indices: &[usize]) {
+        Self::toggle_members(&mut self.selection, indices.iter().map(|&i| &self.repos[i]));
     }
 
     pub fn toggle_group(&mut self, repos: &[RepoInfo]) {
-        let all = !repos.is_empty()
-            && repos
-                .iter()
-                .all(|r| self.selection.contains(&r.abs_path));
+        Self::toggle_members(&mut self.selection, repos.iter());
+    }
+
+    fn toggle_members<'a>(selection: &mut HashSet<String>, repos: impl Iterator<Item = &'a RepoInfo> + Clone) {
+        let all = repos.clone().all(|r| selection.contains(&r.abs_path));
         for repo in repos {
             if all {
-                self.selection.remove(&repo.abs_path);
+                selection.remove(&repo.abs_path);
             } else {
-                self.selection.insert(repo.abs_path.clone());
+                selection.insert(repo.abs_path.clone());
             }
         }
     }
 
     pub fn select_all(&mut self) {
-        for repo in self.visible_repos() {
-            self.selection.insert(repo.abs_path);
-        }
+        let paths: Vec<_> = self.visible_repos().map(|(_, repo)| repo.abs_path.clone()).collect();
+        self.selection.extend(paths);
     }
 
     pub fn clear_selection(&mut self) {
         self.selection.clear();
     }
 
-    pub fn targets_for(&self, row: Option<&ListRow>) -> Vec<RepoInfo> {
+    pub fn target_refs<'a>(&'a self, row: Option<&'a ListRow>) -> Vec<&'a RepoInfo> {
         if !self.selection.is_empty() {
-            return self
-                .repos
-                .iter()
-                .filter(|r| self.selection.contains(&r.abs_path))
-                .cloned()
-                .collect();
+            return self.repos.iter().filter(|r| self.selection.contains(&r.abs_path)).collect();
         }
         match row {
             None => Vec::new(),
-            Some(ListRow::Repo { repo, .. }) => vec![repo.clone()],
-            Some(ListRow::Dir { repos, .. }) => repos.clone(),
+            Some(ListRow::Repo { index, .. }) => vec![&self.repos[*index]],
+            Some(ListRow::Dir { repos, .. }) => repos.iter().map(|&i| &self.repos[i]).collect(),
         }
+    }
+
+    pub fn targets_for(&self, row: Option<&ListRow>) -> Vec<RepoInfo> {
+        self.target_refs(row).into_iter().cloned().collect()
     }
 
     pub fn stats(&self, shown: usize) -> StoreStats {
@@ -507,10 +372,6 @@ impl RepoStore {
         }
     }
 
-    pub fn total_dirs(&self) -> usize {
-        collect_dir_paths(&self.repos).len()
-    }
-
     pub fn parent_dir_of_path(rel_path: &str) -> Option<String> {
         let idx = rel_path.rfind('/')?;
         if idx == 0 {
@@ -521,20 +382,66 @@ impl RepoStore {
     }
 }
 
-/// 按仓库路径查找可变的 RepoInfo 引用（用于惰性加载 remote 等）
-pub fn find_repo_mut<'a>(repos: &'a mut [RepoInfo], abs_path: &str) -> Option<&'a mut RepoInfo> {
-    repos.iter_mut().find(|r| r.abs_path == abs_path)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// 统计每个目录下的仓库数（用于详情）
-pub fn dir_repo_map(repos: &[RepoInfo]) -> HashMap<String, Vec<RepoInfo>> {
-    let mut map: HashMap<String, Vec<RepoInfo>> = HashMap::new();
-    for repo in repos {
-        let parts: Vec<&str> = repo.path.split('/').collect();
-        for i in 1..parts.len() {
-            let dir = parts[..i].join("/");
-            map.entry(dir).or_default().push(repo.clone());
+    #[test]
+    fn select_all_respects_directory_boundary_and_combined_filters() {
+        let mut store = RepoStore::new(String::new(), DiscoverOptions::default());
+        for path in ["sdk/lib", "sdk/lib-old", "sdk/lib-clean", "sdk2/lib", "sdk/tool"] {
+            store.repos.push(RepoInfo {
+                abs_path: path.into(), path: path.into(), dirty: !path.ends_with("clean"),
+                ..Default::default()
+            });
+        }
+        store.dir_scope = Some("sdk".into());
+        store.set_filter("@dirty LIB -old");
+        store.select_all();
+        assert_eq!(store.selection, HashSet::from(["sdk/lib".into()]));
+        store.set_filter("@selected");
+        assert_eq!(store.visible_repos().count(), 1);
+    }
+
+    #[test]
+    fn collapsed_groups_count_each_descendant_once_and_use_visible_members() {
+        let mut store = RepoStore::new(String::new(), DiscoverOptions::default());
+        for (path, staged) in [("a/core", 5), ("b/sub/lib", 3), ("b/tool", 3), ("b/sub/clean", 0)] {
+            store.repos.push(RepoInfo {
+                path: path.into(), abs_path: path.into(), staged, dirty: staged > 0,
+                ..Default::default()
+            });
+        }
+        store.set_sort(SortField::Changes, Some(true));
+        store.collapse_all();
+        let rows = store.build_rows();
+        assert_eq!(rows.len(), 2);
+        let ListRow::Dir { dir, repos, dirty, .. } = &rows[0] else { panic!() };
+        assert_eq!(dir, "b");
+        assert_eq!(repos.as_ref(), &[1, 2, 3]);
+        assert_eq!(*dirty, 2);
+        store.set_filter("@dirty -tool");
+        let filtered = store.build_rows();
+        assert_eq!(filtered[0].key(), "dir:a");
+        for key in ["dir:b", "dir:b/sub"] {
+            let row = filtered.iter().find(|row| row.key() == key).unwrap();
+            assert_eq!(store.targets_for(Some(row)).len(), 1);
+            assert_eq!(store.target_refs(Some(row))[0].path, "b/sub/lib");
         }
     }
-    map
+
+    #[test]
+    fn path_direction_applies_to_directories_and_repos() {
+        let mut store = RepoStore::new(String::new(), DiscoverOptions::default());
+        for path in ["a/r", "z/a", "z/b", "alpha", "beta"] {
+            store.repos.push(RepoInfo {
+                abs_path: path.into(), path: path.into(), ..Default::default()
+            });
+        }
+        let keys = |store: &RepoStore| store.build_rows().iter()
+            .map(|row| row.key().to_owned()).collect::<Vec<_>>();
+        assert_eq!(keys(&store), ["dir:a", "repo:a/r", "dir:z", "repo:z/a", "repo:z/b", "repo:alpha", "repo:beta"]);
+        store.toggle_sort_dir();
+        assert_eq!(keys(&store), ["dir:z", "repo:z/b", "repo:z/a", "dir:a", "repo:a/r", "repo:beta", "repo:alpha"]);
+    }
 }

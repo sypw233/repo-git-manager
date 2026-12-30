@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangedFile {
     pub xy: String,
+    pub renamed_from: Option<String>,
     pub path: String,
 }
 
@@ -19,7 +20,8 @@ pub struct RepoInfo {
     pub unstaged: u32,
     pub untracked: u32,
     pub dirty: bool,
-    pub changes: Vec<ChangedFile>,
+    pub changes: std::sync::Arc<[ChangedFile]>,
+    pub changes_truncated: bool,
     pub last_commit: String,
     pub last_commit_author: String,
     pub last_commit_date: String,
@@ -92,11 +94,13 @@ pub enum ListRow {
         label: String,
         depth: usize,
         collapsed: bool,
-        repos: Vec<RepoInfo>,
+        repos: std::sync::Arc<[usize]>,
+        dirty: usize,
     },
     Repo {
         key: String,
-        repo: RepoInfo,
+        index: usize,
+        path: String,
         depth: usize,
     },
 }
@@ -137,47 +141,14 @@ pub enum ActionId {
     CleanFile,
 }
 
-impl ActionId {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ActionId::Fetch => "fetch",
-            ActionId::Pull => "pull",
-            ActionId::Push => "push",
-            ActionId::Status => "status",
-            ActionId::Log => "log",
-            ActionId::Stash => "stash",
-            ActionId::StashPop => "stash-pop",
-            ActionId::AddAll => "add-all",
-            ActionId::UnstageAll => "unstage-all",
-            ActionId::Commit => "commit",
-            ActionId::Discard => "discard",
-            ActionId::Checkout => "checkout",
-            ActionId::Branch => "branch",
-            ActionId::ResetHard => "reset-hard",
-            ActionId::Clean => "clean",
-            ActionId::StageFile => "stage-file",
-            ActionId::UnstageFile => "unstage-file",
-            ActionId::DiscardFile => "discard-file",
-            ActionId::CleanFile => "clean-file",
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct BatchResult {
     pub repo_path: String,
     pub repo_abs: String,
-    pub action: ActionId,
     pub ok: bool,
     pub skipped: bool,
     pub output: String,
     pub duration_ms: u128,
-}
-
-#[derive(Debug, Clone)]
-pub struct LoadProgress {
-    pub done: usize,
-    pub total: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

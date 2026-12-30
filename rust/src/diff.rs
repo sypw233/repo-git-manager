@@ -1,11 +1,8 @@
-use std::fs;
-use std::path::Path;
-
-use crate::git::git;
+use crate::git::{read_untracked, tracked_diff};
 use crate::types::{ChangedFile, DiffLine, DiffLineKind, FileDiff};
 
 const MAX_DIFF_LINES: usize = 3000;
-const MAX_UNTRACKED_BYTES: u64 = 512 * 1024;
+const MAX_UNTRACKED_BYTES: usize = 512 * 1024;
 
 fn classify(line: &str) -> DiffLineKind {
     if line.starts_with("diff --git ")
@@ -44,15 +41,11 @@ fn classify(line: &str) -> DiffLineKind {
 }
 
 fn parse_diff_output(output: &str) -> (Vec<DiffLine>, usize, usize, bool) {
-    let mut raw: Vec<&str> = output.split('\n').collect();
-    if raw.last() == Some(&"") {
-        raw.pop();
-    }
-    let truncated = raw.len() > MAX_DIFF_LINES;
+    let mut truncated = false;
     let mut lines = Vec::new();
     let mut added = 0;
     let mut removed = 0;
-    for text in raw {
+    for text in output.split_terminator('\n') {
         let kind = classify(text);
         match kind {
             DiffLineKind::Add => added += 1,
@@ -64,6 +57,8 @@ fn parse_diff_output(output: &str) -> (Vec<DiffLine>, usize, usize, bool) {
                 kind,
                 text: text.to_string(),
             });
+        } else {
+            truncated = true;
         }
     }
     (lines, added, removed, truncated)
@@ -75,65 +70,14 @@ fn is_binary_buffer(buffer: &[u8]) -> bool {
 }
 
 fn load_untracked_diff(repo_abs: &str, file: ChangedFile) -> FileDiff {
-    let full = Path::new(repo_abs).join(&file.path);
-    let meta = match fs::metadata(&full) {
-        Ok(m) => m,
-        Err(e) => {
-            return FileDiff {
-                file,
-                lines: Vec::new(),
-                added: 0,
-                removed: 0,
-                binary: false,
-                truncated: false,
-                error: Some(e.to_string()),
-            }
-        }
-    };
-    if !meta.is_file() {
-        return FileDiff {
+    let buffer = match read_untracked(repo_abs, &file.path, MAX_UNTRACKED_BYTES) {
+        Ok(bytes) if bytes.len() <= MAX_UNTRACKED_BYTES => bytes,
+        Ok(_) => return FileDiff {
             file,
-            lines: vec![DiffLine {
-                kind: DiffLineKind::Meta,
-                text: "(不是普通文件，无法预览)".to_string(),
-            }],
-            added: 0,
-            removed: 0,
-            binary: false,
-            truncated: false,
-            error: None,
-        };
-    }
-    if meta.len() > MAX_UNTRACKED_BYTES {
-        return FileDiff {
-            file,
-            lines: vec![DiffLine {
-                kind: DiffLineKind::Meta,
-                text: format!(
-                    "未跟踪文件过大（{} KB），已省略预览",
-                    (meta.len() as f64 / 1024.0).round() as u64
-                ),
-            }],
-            added: 0,
-            removed: 0,
-            binary: false,
-            truncated: true,
-            error: None,
-        };
-    }
-    let buffer = match fs::read(&full) {
-        Ok(b) => b,
-        Err(e) => {
-            return FileDiff {
-                file,
-                lines: Vec::new(),
-                added: 0,
-                removed: 0,
-                binary: false,
-                truncated: false,
-                error: Some(e.to_string()),
-            }
-        }
+            lines: vec![DiffLine { kind: DiffLineKind::Meta, text: "未跟踪文件超过 512 KiB，已省略预览".into() }],
+            added: 0, removed: 0, binary: false, truncated: true, error: None,
+        },
+        Err(e) => return diff_error(file, e.to_string()),
     };
     if is_binary_buffer(&buffer) {
         return FileDiff {
@@ -150,12 +94,7 @@ fn load_untracked_diff(repo_abs: &str, file: ChangedFile) -> FileDiff {
         };
     }
     let text = String::from_utf8_lossy(&buffer).into_owned();
-    let mut raw: Vec<&str> = text.split('\n').collect();
-    if raw.last() == Some(&"") {
-        raw.pop();
-    }
-    let truncated = raw.len() > MAX_DIFF_LINES;
-    let kept: Vec<&str> = raw.into_iter().take(MAX_DIFF_LINES).collect();
+    let mut raw = text.split_terminator('\n');
     let mut lines = vec![
         DiffLine {
             kind: DiffLineKind::Meta,
@@ -174,7 +113,7 @@ fn load_untracked_diff(repo_abs: &str, file: ChangedFile) -> FileDiff {
             text: format!("+++ b/{}", file.path),
         },
     ];
-    for line in &kept {
+    for line in raw.by_ref().take(MAX_DIFF_LINES) {
         lines.push(DiffLine {
             kind: DiffLineKind::Add,
             text: format!("+{}", line),
@@ -182,68 +121,31 @@ fn load_untracked_diff(repo_abs: &str, file: ChangedFile) -> FileDiff {
     }
     FileDiff {
         file,
+        added: lines.len() - 4,
         lines,
-        added: kept.len(),
         removed: 0,
         binary: false,
-        truncated,
+        truncated: raw.next().is_some(),
         error: None,
     }
+}
+
+fn diff_error(file: ChangedFile, error: String) -> FileDiff {
+    FileDiff { file, lines: Vec::new(), added: 0, removed: 0, binary: false, truncated: false, error: Some(error) }
 }
 
 pub fn load_file_diff(repo_abs: &str, file: ChangedFile) -> FileDiff {
     if file.xy == "??" {
         return load_untracked_diff(repo_abs, file);
     }
-    let res = git(
-        repo_abs,
-        &["diff", "--no-color", "--no-ext-diff", "HEAD", "--", &file.path],
-        20_000,
-    );
-    let mut output = String::new();
-    if res.ok {
-        output = res.stdout;
-    } else {
-        let unstaged = git(
-            repo_abs,
-            &["diff", "--no-color", "--no-ext-diff", "--", &file.path],
-            20_000,
-        );
-        let staged = git(
-            repo_abs,
-            &[
-                "diff",
-                "--cached",
-                "--no-color",
-                "--no-ext-diff",
-                "--",
-                &file.path,
-            ],
-            20_000,
-        );
-        if !unstaged.ok && !staged.ok {
-            let reason = if !res.stderr.trim().is_empty() {
-                res.stderr.trim().to_string()
-            } else if !unstaged.stderr.trim().is_empty() {
-                unstaged.stderr.trim().to_string()
-            } else {
-                "git diff 失败".to_string()
-            };
-            return FileDiff {
-                file,
-                lines: Vec::new(),
-                added: 0,
-                removed: 0,
-                binary: false,
-                truncated: false,
-                error: Some(reason),
-            };
-        }
-        let parts: Vec<String> = [staged.stdout, unstaged.stdout]
-            .into_iter()
-            .filter(|p| !p.trim().is_empty())
-            .collect();
-        output = parts.join("\n");
+    const MAX_BYTES: usize = 1024 * 1024;
+    let mut output = match tracked_diff(repo_abs, &file, MAX_BYTES) {
+        Ok(text) => text,
+        Err(reason) => return diff_error(file, reason),
+    };
+    let byte_limit = output.len() > MAX_BYTES;
+    if byte_limit {
+        output.truncate(output.floor_char_boundary(MAX_BYTES));
     }
     if output.trim().is_empty() {
         return FileDiff {
@@ -269,7 +171,7 @@ pub fn load_file_diff(repo_abs: &str, file: ChangedFile) -> FileDiff {
         added,
         removed,
         binary,
-        truncated,
+        truncated: truncated || byte_limit,
         error: None,
     }
 }

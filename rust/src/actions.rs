@@ -2,6 +2,8 @@ use crate::discover::map_pool;
 use crate::git::git;
 use crate::types::{ActionId, BatchResult, RepoInfo};
 
+type ActionSteps = fn(&str) -> Vec<Vec<String>>;
+
 #[derive(Debug, Clone)]
 pub struct PromptSpec {
     pub label: &'static str,
@@ -16,7 +18,7 @@ pub struct ActionDef {
     pub title: &'static str,
     pub description: &'static str,
     pub args: fn(&str) -> Vec<String>,
-    pub steps: Option<fn(&str) -> Vec<Vec<String>>>,
+    pub steps: Option<ActionSteps>,
     pub prompt: Option<PromptSpec>,
     pub destructive: bool,
     pub timeout_ms: u64,
@@ -84,8 +86,28 @@ fn args_fetch(_: &str) -> Vec<String> {
 fn args_pull(_: &str) -> Vec<String> {
     vec!["pull".into(), "--ff-only".into()]
 }
-fn args_push(_: &str) -> Vec<String> {
-    vec!["push".into()]
+fn push_parts(arg: &str) -> Option<(&str, &str, &str)> {
+    let (remote, mapping) = arg.split_once(' ')?;
+    let (src, dst) = mapping.split_once(':')?;
+    [remote, src, dst].iter().all(|s| s.trim() == *s && validate_branch_name(s).is_none())
+        .then_some((remote, src, dst))
+}
+
+fn args_push(arg: &str) -> Vec<String> {
+    let Some((remote, src, dst)) = push_parts(arg) else { return vec![] };
+    vec!["push".into(), "--no-follow-tags".into(), "--recurse-submodules=no".into(),
+        "--".into(), remote.into(), format!("refs/heads/{src}:refs/heads/{dst}")]
+}
+
+fn push_skip_reason(repo: &RepoInfo, arg: &str) -> Option<String> {
+    let Some((remote, src, _)) = push_parts(arg) else { return Some("推送参数无效".into()) };
+    if !git(&repo.abs_path, &["remote", "get-url", "--push", "--", remote], 10_000).ok {
+        return Some(format!("远端 {remote} 不可用"));
+    }
+    if !git(&repo.abs_path, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{src}")], 10_000).ok {
+        return Some(format!("缺少本地分支 {src}"));
+    }
+    None
 }
 fn args_status(_: &str) -> Vec<String> {
     vec!["status".into(), "-sb".into()]
@@ -124,7 +146,8 @@ fn args_discard(_: &str) -> Vec<String> {
     vec!["checkout".into(), "--".into(), ".".into()]
 }
 fn args_checkout(arg: &str) -> Vec<String> {
-    vec!["checkout".into(), arg.into()]
+    // 缺少目标分支时禁止 Git 回退到还原同名文件。
+    vec!["checkout".into(), arg.into(), "--".into()]
 }
 fn args_branch(arg: &str) -> Vec<String> {
     vec!["checkout".into(), "-b".into(), arg.into()]
@@ -182,7 +205,7 @@ pub fn actions() -> Vec<ActionDef> {
             id: ActionId::Push,
             key: "P",
             title: "push",
-            description: "git push",
+            description: "指定远端、本地分支和目标分支…",
             args: args_push,
             steps: None,
             prompt: None,
@@ -441,14 +464,15 @@ pub fn action_command(action: &ActionDef, arg: &str) -> String {
     let steps = action_steps(action, arg)
         .into_iter()
         .map(|step| {
-            step.iter()
+            let args = step.iter()
                 .map(|s| shell_quote_arg(s))
                 .collect::<Vec<_>>()
-                .join(" ")
+                .join(" ");
+            format!("git {args}")
         })
         .collect::<Vec<_>>()
         .join(" && ");
-    format!("git {}", steps)
+    steps
 }
 
 pub fn has_remote(repo: &RepoInfo) -> bool {
@@ -469,14 +493,14 @@ pub fn unavailable_reason(action: ActionId, repo: &RepoInfo) -> Option<String> {
         return Some("仓库读取失败".to_string());
     }
     match action {
-        ActionId::Fetch => {
+        ActionId::Fetch | ActionId::Push => {
             if has_remote(repo) {
                 None
             } else {
                 Some("无 remote".to_string())
             }
         }
-        ActionId::Pull | ActionId::Push => {
+        ActionId::Pull => {
             if !has_remote(repo) {
                 return Some("无 remote".to_string());
             }
@@ -537,30 +561,49 @@ pub fn unavailable_reason(action: ActionId, repo: &RepoInfo) -> Option<String> {
     }
 }
 
+pub fn checkout_skip_reason(list: &crate::refs::BranchList, name: &str) -> Option<String> {
+    let branches = match list {
+        Ok(branches) => branches,
+        Err(e) => return Some(format!("读取分支失败：{e}")),
+    };
+    match branches.iter().find(|b| b.name == name) {
+        None => Some("没有此本地分支".into()),
+        Some(b) if b.current => Some("已在目标分支".into()),
+        _ => None,
+    }
+}
+
 pub fn run_batch(
     targets: &[RepoInfo],
     action: &ActionDef,
     arg: &str,
-    skip_reason: Option<&(dyn Fn(&RepoInfo) -> Option<String> + Sync)>,
+    skip_unavailable: bool,
+    prechecked: &[Option<String>],
     on_progress: Option<&(dyn Fn(usize, usize) + Sync)>,
 ) -> Vec<BatchResult> {
     let total = targets.len();
     let done = std::sync::atomic::AtomicUsize::new(0);
-    map_pool(targets, action.concurrency, |repo, _idx| {
+    map_pool(targets, action.concurrency, |repo, idx| {
         let start = std::time::Instant::now();
-        let result = if let Some(reason_fn) = skip_reason {
-            if let Some(reason) = reason_fn(repo) {
-                BatchResult {
-                    repo_path: repo.path.clone(),
-                    repo_abs: repo.abs_path.clone(),
-                    action: action.id,
-                    ok: false,
-                    skipped: true,
-                    output: format!("跳过：{}", reason),
-                    duration_ms: 0,
+        let reason = if action.id == ActionId::Push {
+            prechecked.get(idx).cloned().flatten().or_else(|| push_skip_reason(repo, arg))
+        } else if skip_unavailable {
+            unavailable_reason(action.id, repo).or_else(|| {
+                if action.id != ActionId::Checkout { return None; }
+                match prechecked.get(idx) {
+                    Some(reason) => reason.clone(),
+                    None => checkout_skip_reason(&crate::refs::list_branches(&repo.abs_path), arg),
                 }
-            } else {
-                execute_action(repo, action, arg, start)
+            })
+        } else { None };
+        let result = if let Some(reason) = reason {
+            BatchResult {
+                repo_path: repo.path.clone(),
+                repo_abs: repo.abs_path.clone(),
+                ok: false,
+                skipped: true,
+                output: format!("跳过：{}", reason),
+                duration_ms: 0,
             }
         } else {
             execute_action(repo, action, arg, start)
@@ -579,7 +622,14 @@ fn execute_action(
     arg: &str,
     start: std::time::Instant,
 ) -> BatchResult {
-    let steps = action_steps(action, arg);
+    let mut steps = action_steps(action, arg);
+    if action.id == ActionId::UnstageFile {
+        if let Some(old) = repo.changes.iter().find(|f| f.path == arg)
+            .and_then(|f| f.renamed_from.as_ref())
+        {
+            steps[0].push(old.clone());
+        }
+    }
     let mut outputs: Vec<String> = Vec::new();
     let mut ok = true;
     let mut timed_out = false;
@@ -637,7 +687,6 @@ fn execute_action(
     BatchResult {
         repo_path: repo.path.clone(),
         repo_abs: repo.abs_path.clone(),
-        action: action.id,
         ok,
         skipped: false,
         output,

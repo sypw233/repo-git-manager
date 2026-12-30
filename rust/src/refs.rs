@@ -1,5 +1,64 @@
 use crate::git::git;
 
+pub type BranchList = Result<Vec<BranchInfo>, String>;
+
+#[derive(Debug, Clone, Default)]
+pub struct PushRefs {
+    pub remotes: Vec<String>,
+    pub local: Vec<String>,
+    pub tracking: Vec<String>,
+}
+
+pub fn push_refs(path: &str) -> Result<PushRefs, String> {
+    let names = git(path, &["remote"], 10_000);
+    if !names.ok {
+        return Err(names.stderr);
+    }
+    let mut result = PushRefs::default();
+    let valid = |s: &str| s.trim() == s && crate::actions::validate_branch_name(s).is_none();
+    result
+        .remotes
+        .extend(names.stdout.lines().filter(|s| valid(s)).map(String::from));
+    if result.remotes.is_empty() {
+        return Err("无可用远端".into());
+    }
+    let refs = git(
+        path,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname)%09%(HEAD)%09%(symref)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+        15_000,
+    );
+    if !refs.ok {
+        return Err(refs.stderr);
+    }
+    for row in refs.stdout.lines() {
+        let mut fields = row.split('\t');
+        let name = fields.next().unwrap_or_default();
+        let current = fields.next() == Some("*");
+        if fields.next() != Some("") {
+            continue;
+        }
+        if let Some(local) = name.strip_prefix("refs/heads/").filter(|s| valid(s)) {
+            if current {
+                result.local.insert(0, local.into());
+            } else {
+                result.local.push(local.into());
+            }
+        } else if let Some(remote) = name.strip_prefix("refs/remotes/") {
+            result.tracking.push(remote.into());
+        }
+    }
+    if result.local.is_empty() {
+        return Err("没有可推送的本地分支".into());
+    }
+    Ok(result)
+}
+
 #[derive(Debug, Clone)]
 pub struct BranchInfo {
     pub name: String,
@@ -17,13 +76,13 @@ pub struct CommitInfo {
     pub date: String,
 }
 
-pub fn list_branches(repo_abs: &str) -> Result<Vec<BranchInfo>, String> {
+pub fn list_branches(repo_abs: &str) -> BranchList {
     let res = git(
         repo_abs,
         &[
             "for-each-ref",
             "--sort=-committerdate",
-            "--format=%(refname:short)%09%(HEAD)%09%(upstream:short)%09%(committerdate:relative)",
+            "--format=%(refname:strip=2)%09%(HEAD)%09%(upstream:short)%09%(committerdate:relative)",
             "refs/heads",
         ],
         15_000,
@@ -52,7 +111,7 @@ pub fn list_branches(repo_abs: &str) -> Result<Vec<BranchInfo>, String> {
             date: parts.get(3).copied().unwrap_or("").to_string(),
         });
     }
-    branches.sort_by(|a, b| b.current.cmp(&a.current));
+    branches.sort_by_key(|branch| !branch.current);
     Ok(branches)
 }
 

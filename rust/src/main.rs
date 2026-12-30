@@ -5,6 +5,7 @@ mod clipboard;
 mod config;
 mod diff;
 mod discover;
+mod display;
 mod git;
 mod refs;
 mod render;
@@ -18,20 +19,16 @@ use std::env;
 use std::fs;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
+use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use ratatui::backend::CrosstermBackend;
-use ratatui::Terminal;
 
 use app::App;
 use discover::DiscoverOptions;
 
-const VERSION: &str = "0.11.0";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn expand_home(input: &str) -> String {
     if input == "~" {
@@ -206,51 +203,25 @@ fn main() {
 
 fn run(root: String, opts: DiscoverOptions) -> io::Result<()> {
     crossterm::style::force_color_output(true);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = restore_terminal();
+        hook(info);
+    }));
     enable_raw_mode()?;
+    let result = run_tui(root, opts);
+    result.and(restore_terminal())
+}
+
+fn restore_terminal() -> io::Result<()> {
+    let raw = disable_raw_mode();
+    raw.and(execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture, LeaveAlternateScreen, crossterm::cursor::Show))
+}
+
+fn run_tui(root: String, opts: DiscoverOptions) -> io::Result<()> {
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
-
-    let mut app = App::new(root, opts);
-    let mut dirty = true;
-
-    let result: io::Result<()> = (|| {
-        loop {
-        if app.tick() {
-            dirty = true;
-        }
-        if dirty {
-            terminal.draw(|frame| app.render(frame))?;
-            dirty = false;
-        }
-        if app.quit {
-            break;
-        }
-        if event::poll(Duration::from_millis(80))? {
-            match event::read()? {
-                Event::Key(key) => {
-                    app.handle_key(key);
-                    dirty = true;
-                }
-                Event::Mouse(mouse) => {
-                    app.handle_mouse(mouse);
-                    dirty = true;
-                }
-                Event::Resize(_, _) => {
-                    app.menu = None;
-                    dirty = true;
-                }
-                _ => {}
-            }
-        }
-        }
-        Ok(())
-    })();
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
-    terminal.show_cursor()?;
-    result
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
+    let mut app = App::new(root, opts, config::Config::load());
+    app.start_load(true);
+    display::run(&mut app, &mut stdout)
 }
