@@ -859,31 +859,19 @@ impl App {
 
     fn toggle_collapse_current(&mut self) {
         let Some(row) = self.current_row() else { return };
-        match row {
-            ListRow::Dir { dir, .. } => self.toggle_collapse_dir(&dir),
-            ListRow::Repo { path, .. } => {
-                if let Some(parent) = RepoStore::parent_dir_of_path(&path) {
-                    self.toggle_collapse_dir(&parent);
-                }
-            }
+        if let ListRow::Dir { dir, .. } = &row {
+            self.toggle_collapse_dir(dir);
+        } else if let Some(parent) = row.parent_dir() {
+            self.toggle_collapse_dir(parent);
         }
     }
 
     fn collapse_or_parent(&mut self) {
         let Some(row) = self.current_row() else { return };
-        match &row {
-            ListRow::Dir { dir, collapsed, .. } => {
-                if !*collapsed {
-                    self.toggle_collapse_dir(dir);
-                } else if let Some(parent) = RepoStore::parent_dir_of_path(dir) {
-                    self.move_to_dir(&parent);
-                }
-            }
-            ListRow::Repo { path, .. } => {
-                if let Some(parent) = RepoStore::parent_dir_of_path(path) {
-                    self.move_to_dir(&parent);
-                }
-            }
+        if let ListRow::Dir { dir, collapsed: false, .. } = &row {
+            self.toggle_collapse_dir(dir);
+        } else if let Some(parent) = row.parent_dir() {
+            self.move_to_dir(parent);
         }
     }
 

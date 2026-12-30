@@ -749,7 +749,12 @@ impl App {
                     let path_w = row_w
                         .saturating_sub(4 + indent_w + 2 + branch_w + sync_w)
                         .max(6);
-                    let name = fit(&truncate(&repo.name, path_w), path_w);
+                    let label = if repo.path == "." {
+                        &repo.name
+                    } else {
+                        repo.path.splitn(*depth + 1, '/').last().unwrap_or(&repo.name)
+                    };
+                    let name = fit(&truncate(label, path_w), path_w);
                     let name_color = if repo.error.is_some() {
                         theme::RED
                     } else if is_cursor || is_hover || selected {

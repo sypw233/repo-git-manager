@@ -106,6 +106,15 @@ pub enum ListRow {
 }
 
 impl ListRow {
+    pub fn parent_dir(&self) -> Option<&str> {
+        let path = match self {
+            ListRow::Dir { dir, .. } => dir,
+            ListRow::Repo { path, .. } => path,
+        };
+        let (end, _) = path.match_indices('/').nth(self.depth().checked_sub(1)?)?;
+        Some(&path[..end])
+    }
+
     pub fn key(&self) -> &str {
         match self {
             ListRow::Dir { key, .. } | ListRow::Repo { key, .. } => key,

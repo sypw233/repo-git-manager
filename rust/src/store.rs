@@ -25,14 +25,17 @@ fn compare_repos(a: &RepoInfo, b: &RepoInfo, field: SortField, desc: bool) -> st
 }
 
 fn collect_dir_paths(repos: &[RepoInfo]) -> HashSet<String> {
+    let mut seen = HashSet::new();
     let mut dirs = HashSet::new();
     for repo in repos {
-        let parts: Vec<&str> = repo.path.split('/').collect();
-        for i in 1..parts.len() {
-            dirs.insert(parts[..i].join("/"));
+        for (end, _) in repo.path.match_indices('/') {
+            let dir = &repo.path[..end];
+            if !seen.insert(dir) {
+                dirs.insert(dir);
+            }
         }
     }
-    dirs
+    dirs.into_iter().map(str::to_owned).collect()
 }
 
 pub struct RepoStore {
@@ -254,6 +257,10 @@ impl RepoStore {
                 (if desc { order.reverse() } else { order }).then_with(|| a.0.cmp(b.0))
             });
             for (name, mut child) in children {
+                if let [index] = child.members.as_slice() {
+                    rows.push(store.repo_row(*index, depth));
+                    continue;
+                }
                 let dir = if parent.is_empty() {
                     name.to_owned()
                 } else {
@@ -276,13 +283,7 @@ impl RepoStore {
             let mut repos = node.direct;
             repos.sort_by(|&a, &b| compare_repos(&store.repos[a], &store.repos[b], field, desc));
             for index in repos {
-                let repo = &store.repos[index];
-                rows.push(ListRow::Repo {
-                    key: format!("repo:{}", repo.abs_path),
-                    index,
-                    path: repo.path.clone(),
-                    depth,
-                });
+                rows.push(store.repo_row(index, depth));
             }
         }
         let mut rows = Vec::new();
@@ -290,7 +291,25 @@ impl RepoStore {
         rows
     }
 
+    fn repo_row(&self, index: usize, depth: usize) -> ListRow {
+        let repo = &self.repos[index];
+        ListRow::Repo {
+            key: format!("repo:{}", repo.abs_path),
+            index,
+            path: repo.path.clone(),
+            depth,
+        }
+    }
+
     pub fn fallback_key(&self, row: &ListRow, rows: &[ListRow]) -> Option<String> {
+        if let ListRow::Dir { dir, .. } = row {
+            let prefix = format!("{dir}/");
+            if let Some(merged) = rows.iter().find(|r| {
+                matches!(r, ListRow::Repo { path, depth, .. } if *depth <= row.depth() && path.starts_with(&prefix))
+            }) {
+                return Some(merged.key().to_owned());
+            }
+        }
         let keys: HashSet<&str> = rows.iter().map(|r| r.key()).collect();
         let path = match row {
             ListRow::Dir { dir, .. } => dir.clone(),
@@ -372,14 +391,6 @@ impl RepoStore {
         }
     }
 
-    pub fn parent_dir_of_path(rel_path: &str) -> Option<String> {
-        let idx = rel_path.rfind('/')?;
-        if idx == 0 {
-            None
-        } else {
-            Some(rel_path[..idx].to_string())
-        }
-    }
 }
 
 #[cfg(test)]
@@ -422,12 +433,20 @@ mod tests {
         assert_eq!(*dirty, 2);
         store.set_filter("@dirty -tool");
         let filtered = store.build_rows();
-        assert_eq!(filtered[0].key(), "dir:a");
-        for key in ["dir:b", "dir:b/sub"] {
-            let row = filtered.iter().find(|row| row.key() == key).unwrap();
-            assert_eq!(store.targets_for(Some(row)).len(), 1);
-            assert_eq!(store.target_refs(Some(row))[0].path, "b/sub/lib");
-        }
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].key(), "repo:a/core");
+        assert_eq!(filtered[1].key(), "repo:b/sub/lib");
+        assert_eq!(filtered[1].parent_dir(), None);
+        assert_eq!(store.fallback_key(&rows[0], &filtered).as_deref(), Some("repo:b/sub/lib"));
+        assert_eq!(store.targets_for(Some(&filtered[1])).len(), 1);
+        assert_eq!(store.target_refs(Some(&filtered[1]))[0].path, "b/sub/lib");
+        store.set_filter("@dirty");
+        let nested = store.build_rows();
+        let row = nested.iter().find(|row| row.key() == "repo:b/sub/lib").unwrap();
+        assert_eq!(row.parent_dir(), Some("b"));
+        store.set_filter("");
+        assert_eq!(store.collapsed_count(), 2);
+        assert_eq!(store.build_rows()[0].key(), "dir:b");
     }
 
     #[test]
@@ -440,8 +459,8 @@ mod tests {
         }
         let keys = |store: &RepoStore| store.build_rows().iter()
             .map(|row| row.key().to_owned()).collect::<Vec<_>>();
-        assert_eq!(keys(&store), ["dir:a", "repo:a/r", "dir:z", "repo:z/a", "repo:z/b", "repo:alpha", "repo:beta"]);
+        assert_eq!(keys(&store), ["repo:a/r", "dir:z", "repo:z/a", "repo:z/b", "repo:alpha", "repo:beta"]);
         store.toggle_sort_dir();
-        assert_eq!(keys(&store), ["dir:z", "repo:z/b", "repo:z/a", "dir:a", "repo:a/r", "repo:beta", "repo:alpha"]);
+        assert_eq!(keys(&store), ["dir:z", "repo:z/b", "repo:z/a", "repo:a/r", "repo:beta", "repo:alpha"]);
     }
 }
