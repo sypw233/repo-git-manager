@@ -106,7 +106,7 @@ impl App {
             seq,
             buttons,
             box_rect: Rect::default(),
-            list_height: 10,
+            list_height: 0,
             scroll_max: 0,
         });
         self.mode = Mode::Picker;
@@ -165,19 +165,14 @@ impl App {
         loop {
             idx += delta;
             if idx < 0 || idx >= len {
-                return;
+                break;
             }
             if !p.items[idx as usize].disabled {
                 p.selected = idx as usize;
                 break;
             }
         }
-        let h = p.list_height.max(1);
-        if p.selected < p.scroll {
-            p.scroll = p.selected;
-        } else if p.selected >= p.scroll + h {
-            p.scroll = p.selected + 1 - h;
-        }
+        p.reveal_selected();
     }
 
     fn picker_edge(&mut self, last: bool) {
@@ -191,12 +186,7 @@ impl App {
         };
         if let Some(i) = target {
             p.selected = i;
-            let h = p.list_height.max(1);
-            if p.selected < p.scroll {
-                p.scroll = p.selected;
-            } else if p.selected >= p.scroll + h {
-                p.scroll = p.selected + 1 - h;
-            }
+            p.reveal_selected();
         }
     }
 
@@ -332,6 +322,7 @@ impl App {
     }
 
     pub(super) fn handle_picker_key(&mut self, key: KeyEvent) {
+        self.hover = None;
         match key.code {
             KeyCode::Backspace | KeyCode::Left => self.push_back(),
             KeyCode::Esc => self.picker_cancel(),
@@ -349,7 +340,15 @@ impl App {
             }
             KeyCode::Home | KeyCode::Char('g') => self.picker_edge(false),
             KeyCode::End | KeyCode::Char('G') => self.picker_edge(true),
-            KeyCode::Enter | KeyCode::Char('\n') => self.picker_confirm(),
+            KeyCode::Enter | KeyCode::Char('\n') => {
+                if !self
+                    .picker
+                    .as_mut()
+                    .is_some_and(PickerState::reveal_selected)
+                {
+                    self.picker_confirm();
+                }
+            }
             KeyCode::Char('r') => self.picker_refresh(),
             KeyCode::Char('i') => self.picker_manual_input(),
             KeyCode::Char('+') => self.picker_load_more(),

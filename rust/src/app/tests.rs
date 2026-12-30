@@ -201,6 +201,108 @@ fn context_commit_keeps_selection_and_modal_file_scope() {
 }
 
 #[test]
+fn different_button_and_key_restore_upstream_without_changing_other_filters() {
+    let mut app = App::new(String::new(), DiscoverOptions::default(), Config::default());
+    for (name, ahead, behind, dirty) in [
+        ("ahead", 1, 0, false),
+        ("behind", 0, 1, true),
+        ("fork", 1, 1, true),
+        ("equal", 0, 0, true),
+    ] {
+        app.store.repos.push(RepoInfo {
+            upstream: "origin/main".into(),
+            comparison_known: true,
+            ahead,
+            behind,
+            dirty,
+            ..test_repo(name, "main")
+        });
+    }
+    app.store.set_sync_filter(SyncFilter::Synced);
+    app.rebuild_rows();
+    let mut terminal = Terminal::new(TestBackend::new(50, 20)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let button = app
+        .hit_regions
+        .iter()
+        .find(|r| r.id == HitId::Toolbar("different".into()))
+        .unwrap()
+        .rect;
+    app.handle_left_down(button.x, button.y);
+    assert_eq!(app.rows.len(), 3);
+    assert_eq!(app.store.sync_filter, SyncFilter::Different);
+    app.handle_key(KeyCode::Char('D').into());
+    assert_eq!(app.rows.len(), 2);
+    app.store.set_filter("-fork");
+    app.handle_key(KeyCode::Char('E').into());
+    assert_eq!(app.store.sync_filter, SyncFilter::Synced);
+    assert!(app.store.dirty_only);
+    assert_eq!(app.store.filter, "-fork");
+    assert!(matches!(&app.rows[..], [ListRow::Repo { index: 3, .. }]));
+    app.handle_key(KeyCode::Char('E').into());
+    assert!(matches!(&app.rows[..], [ListRow::Repo { index: 1, .. }]));
+    app.handle_key(KeyCode::Esc.into());
+    assert_eq!(app.store.sync_filter, SyncFilter::All);
+    assert_eq!(app.rows.len(), 2);
+}
+
+#[test]
+fn upstream_menu_combines_filters_and_restores_folds() {
+    let mut app = App::new(String::new(), DiscoverOptions::default(), Config::default());
+    for (i, (ahead, behind)) in [(0, 0), (1, 0), (0, 2), (3, 4), (0, 0), (0, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut repo = test_repo(&format!("sdk/lib{i}"), "main");
+        repo.ahead = ahead;
+        repo.behind = behind;
+        repo.comparison_known = i < 4;
+        if i != 4 {
+            repo.upstream = "origin/main".into();
+        }
+        repo.dirty = i != 0;
+        app.store.repos.push(repo);
+    }
+    app.store.collapse_all();
+    app.rebuild_rows();
+    assert_eq!(app.rows.len(), 1);
+    assert_eq!(app.store.sync_counts(), [6, 3, 2, 2, 1, 1, 1, 1]);
+    app.handle_key(KeyCode::Char('R').into());
+    app.handle_key(KeyCode::Char('0').into());
+    app.handle_key(KeyCode::Char('2').into());
+    assert_eq!(app.rows.len(), 4);
+    app.handle_key(KeyCode::Esc.into());
+    assert_eq!(app.rows.len(), 1);
+    app.store.set_filter("lib -lib1");
+    app.store.dirty_only = true;
+    app.rebuild_rows();
+    app.dispatch_toolbar("sync");
+    assert_eq!(app.store.sync_counts(), [4, 2, 1, 2, 1, 0, 1, 1]);
+    let mut terminal = Terminal::new(TestBackend::new(50, 20)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let row = app
+        .hit_regions
+        .iter()
+        .find(|r| r.id == HitId::MenuItem(4))
+        .unwrap()
+        .rect;
+    app.handle_left_down(row.x, row.y);
+    assert_eq!(app.store.sync_filter, SyncFilter::Diverged);
+    app.store.select_all();
+    assert_eq!(app.store.selection, HashSet::from(["sdk/lib3".into()]));
+    app.handle_key(KeyCode::Esc.into());
+    assert_eq!(app.store.filter, "lib -lib1");
+    assert!(app.store.dirty_only);
+    app.store.set_filter("@diff @ahead @behind @diverged");
+    app.rebuild_rows();
+    assert!(matches!(
+        app.rows.last(),
+        Some(ListRow::Repo { index: 3, .. })
+    ));
+    assert_eq!(app.rows.len(), 2);
+}
+
+#[test]
 fn filtered_menu_keeps_its_targets_when_remotes_arrive() {
     let mut app = App::new(String::new(), DiscoverOptions::default(), Config::default());
     for path in ["sdk/visible", "sdk/hidden"] {
@@ -236,6 +338,110 @@ fn filtered_menu_keeps_its_targets_when_remotes_arrive() {
 }
 
 #[test]
+fn settings_hover_wheel_and_drag_preserve_keyboard_target() {
+    let mut app = App::new(String::new(), DiscoverOptions::default(), Config::default());
+    app.open_settings();
+    let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let region = |id| app.hit_regions.iter().find(|r| r.id == id).unwrap().rect;
+    let row = region(HitId::SettingsSlot(1));
+    let bar = region(HitId::ScrollBar(ScrollArea::Settings));
+    let pos = (row.x, row.y);
+    assert!(app.handle_mouse_move(row.x, row.y));
+    let frame = terminal.draw(|f| app.render(f)).unwrap();
+    assert_eq!(frame.buffer[pos].symbol(), "›");
+    assert_eq!(frame.buffer[pos].bg, theme::HOVER_BUTTON_BG);
+    assert_eq!(frame.buffer[(row.x, row.y - 1)].symbol(), "▸");
+    app.handle_scroll(row.x, row.y, 3);
+    let frame = terminal.draw(|f| app.render(f)).unwrap();
+    assert_eq!(frame.buffer[pos].symbol(), "›");
+    assert_eq!(frame.buffer[(row.x + 2, row.y)].symbol(), "扫");
+    assert_eq!((app.settings.scroll, app.settings.selected), (3, 0));
+    app.handle_left_down(bar.x, bar.y);
+    app.drag_scroll(ScrollArea::Settings, bar.bottom() - 1);
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.settings.scroll, app.settings.max_scroll);
+    assert_eq!(app.settings.selected, 0);
+    assert!(app.hover.is_none());
+    app.handle_key(KeyCode::Enter.into());
+    assert_eq!(app.settings.scroll, 0);
+    assert!(app.input.is_none());
+    app.handle_key(KeyCode::Enter.into());
+    assert!(matches!(
+        app.input.unwrap().purpose,
+        InputPurpose::SettingText {
+            field: SettingField::AcpCommand
+        }
+    ));
+}
+
+#[test]
+fn scrolling_from_disabled_setting_restores_hover_under_stationary_pointer() {
+    let mut app = App::new(String::new(), DiscoverOptions::default(), Config::default());
+    app.config.low_bandwidth = true;
+    app.open_settings();
+    let mut terminal = Terminal::new(TestBackend::new(66, 16)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    app.handle_key(KeyCode::End.into());
+    terminal.draw(|f| app.render(f)).unwrap();
+    let slot = app.settings.view_h - 2;
+    let row = app
+        .hit_regions
+        .iter()
+        .find(|r| r.id == HitId::SettingsSlot(slot))
+        .unwrap()
+        .rect;
+    let pos = (row.x, row.y);
+    app.handle_mouse_move(row.x, row.y);
+    app.handle_left_down(row.x, row.y);
+    assert_eq!(app.settings.selected, SettingField::ALL.len() - 1);
+    assert_eq!(
+        terminal.draw(|f| app.render(f)).unwrap().buffer[pos].symbol(),
+        " "
+    );
+    app.handle_scroll(row.x, row.y, -3);
+    assert_eq!(
+        terminal.draw(|f| app.render(f)).unwrap().buffer[pos].symbol(),
+        "›"
+    );
+}
+
+#[test]
+fn picker_mouse_browses_without_moving_focus_and_click_uses_visible_row() {
+    use crate::refs::PushRefs;
+    let mut app = App::new(String::new(), DiscoverOptions::default(), Config::default());
+    app.open_picker(
+        PickerKind::Push,
+        ActionId::Push,
+        vec![test_repo("a", "main")],
+        true,
+    );
+    app.handle_app_event(AppEvent::PushRefs {
+        seq: app.picker_seq,
+        lists: vec![Ok(PushRefs {
+            remotes: (0..20).map(|i| format!("remote{i}")).collect(),
+            local: vec!["main".into()],
+            tracking: vec![],
+        })],
+    });
+    let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let row = app
+        .hit_regions
+        .iter()
+        .find(|r| r.id == HitId::PickerSlot(1))
+        .unwrap()
+        .rect;
+    app.handle_mouse_move(row.x, row.y);
+    app.handle_scroll(row.x, row.y, 3);
+    terminal.draw(|f| app.render(f)).unwrap();
+    let p = app.picker.as_ref().unwrap();
+    assert_eq!((p.scroll, p.selected), (3, 0));
+    app.handle_left_down(row.x, row.y);
+    assert!(app.picker.as_ref().unwrap().summary.contains("remote4"));
+}
+
+#[test]
 fn settings_feedback_leaves_current_row_clickable_after_resize() {
     let mut app = App::new(String::new(), DiscoverOptions::default(), Config::default());
     app.open_settings();
@@ -246,7 +452,7 @@ fn settings_feedback_leaves_current_row_clickable_after_resize() {
     let row = app
         .hit_regions
         .iter()
-        .find(|r| r.id == HitId::SettingsRow(app.settings.selected))
+        .find(|r| r.id == HitId::SettingsSlot(app.settings.selected - app.settings.scroll))
         .unwrap()
         .rect;
     app.handle_left_down(row.x, row.y);
@@ -379,6 +585,66 @@ fn confirmation_scrolls_all_targets_then_returns_to_batch() {
     app.handle_key(KeyCode::Esc.into());
     assert_eq!((app.mode, app.batch.selected), (Mode::Batch, 5));
     assert!(!app.busy);
+}
+
+#[test]
+fn update_checks_respect_preferences_and_keep_repository_state() {
+    let mut app = App::new(String::new(), DiscoverOptions::default(), Config::default());
+    app.store.repos.push(test_repo("project", "main"));
+    app.store.toggle_select(0);
+    let newer = || {
+        AppEvent::UpdateChecked(Ok((
+            crate::update::Release {
+                tag: "v20.0.0".into(),
+                newer: true,
+            },
+            Duration::from_secs(100),
+        )))
+    };
+    app.config.auto_check_updates = false;
+    app.handle_app_event(newer());
+    assert!(app.update.latest.is_none() && app.toast.is_none());
+    app.config.auto_check_updates = true;
+    app.handle_app_event(AppEvent::UpdateChecked(Err("超时")));
+    assert!(app.toast.is_none() && app.update.next_check.is_some());
+    app.handle_app_event(newer());
+    assert!(app.toast.as_ref().unwrap().message.contains("v20.0.0"));
+    app.open_settings();
+    app.update.manual = true;
+    app.handle_app_event(AppEvent::UpdateChecked(Err("无法连接 GitHub")));
+    assert_eq!(
+        app.setting_value(SettingField::CheckUpdates),
+        "无法连接 GitHub"
+    );
+    assert_eq!(app.update.latest.unwrap().tag, "v20.0.0");
+    assert!(app.store.selection.contains("project"));
+    assert_eq!(app.mode, Mode::Settings);
+    assert!(!app.busy && !app.update.checking);
+}
+
+#[test]
+fn install_confirmation_cancel_and_retry_stay_in_settings() {
+    let mut app = App::new(String::new(), DiscoverOptions::default(), Config::default());
+    app.open_settings();
+    app.update.latest = Some(crate::update::Release { tag: "v99.0.0".into(), newer: true });
+    app.settings.selected = SettingField::ALL.iter().position(|&f| f == SettingField::InstallUpdate).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(50, 20)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    app.handle_key(KeyCode::Enter.into());
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    assert_eq!(app.mode, Mode::Confirm);
+    assert!(!app.update.can_check());
+    assert_eq!(app.hit_regions.len(), 2);
+    assert!(app.hit_regions.iter().all(|hit| matches!(hit.id, HitId::ConfirmYes | HitId::ConfirmNo)));
+    app.handle_key(KeyCode::Esc.into());
+    assert_eq!(app.mode, Mode::Settings);
+    assert!(app.update.can_check());
+    app.handle_app_event(AppEvent::UpdateProgress(55));
+    assert!(app.setting_value(SettingField::InstallUpdate).contains("55%"));
+    app.handle_app_event(AppEvent::UpdateReady(Err("校验失败")));
+    assert!(app.setting_value(SettingField::InstallUpdate).contains("重试"));
+    assert_eq!(app.update.available(),Some("v99.0.0"));
+    assert!(app.update.can_check());
 }
 
 #[test]

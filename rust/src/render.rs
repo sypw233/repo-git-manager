@@ -12,7 +12,8 @@ use crate::app::{
 };
 use crate::text::{display_width, fit, input_window, pad_left, pad_right, truncate, wrap_text};
 use crate::theme;
-use crate::types::{DiffLineKind, ListRow, RepoInfo};
+use crate::store::SyncFilter;
+use crate::types::{DiffLineKind, ListRow, RepoInfo, SyncState};
 
 mod commit;
 mod diff;
@@ -154,7 +155,18 @@ impl App {
         if (batch || self.mode == Mode::Settings) && (self.input.is_some() || self.picker.is_some() || self.confirm.is_some()) {
             self.hit_regions.clear();
         }
-        if self.confirm.is_some() {
+        if let crate::update::Install::Confirm(tag) = &self.update.install {
+            frame.buffer_mut().content.iter_mut().for_each(shade_cell);
+            let rect = centered(area, 76, 9);
+            clear_popup(frame, rect);
+            let blk = block("安装更新", theme::ACCENT, theme::OVERLAY_BG, BorderType::Rounded);
+            let inner = blk.inner(rect);
+            frame.render_widget(blk, rect);
+            let path = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+            let msg = format!(" v{} → {tag}\n 从 GitHub 下载并校验 SHA-256\n 替换当前程序，重启后生效\n {}", crate::VERSION, path);
+            frame.render_widget(Paragraph::new(msg).style(Style::default().fg(theme::BRIGHT)),inner);
+            self.draw_confirm_buttons(frame,inner);
+        } else if self.confirm.is_some() {
             frame.buffer_mut().content.iter_mut().for_each(shade_cell);
             self.draw_confirm(frame, area);
         } else if self.picker.is_some() {
@@ -213,6 +225,14 @@ impl App {
 
     fn draw_header(&mut self, frame: &mut Frame, rect: Rect) {
         let width = rect.width as usize;
+        let badge = match &self.update.install {
+            crate::update::Install::Installed(_) => Some(" 已更新 · 请重启 ".into()),
+            crate::update::Install::Downloading(n) => Some(format!(" 下载中 {n}% ")),
+            _ => self.update.available().map(|tag| format!(" 新版 {tag} ")),
+        }
+            .filter(|s| display_width(s) + 12 <= width)
+            .unwrap_or_default();
+        let width = width - display_width(&badge);
         let stats = self.store.stats(
             self.rows
                 .iter()
@@ -269,10 +289,7 @@ impl App {
         } else {
             truncate(&compact, width)
         };
-        let line = Line::from(vec![Span::styled(
-            fit(&text, width),
-            Style::default().fg(theme::TEXT),
-        )]);
+        let line = Line::from(vec![sp(fit(&text, width), theme::TEXT), sp_bold(badge, theme::GREEN)]);
         frame.render_widget(
             Paragraph::new(line).style(Style::default().bg(theme::PANEL_ALT)),
             rect,
@@ -286,6 +303,8 @@ impl App {
                     " ↑↓ 选择 · Enter 执行 · Esc 关闭（禁用项灰显原因，鼠标点击/滚轮可用）",
                     " ↑↓ Enter Esc",
                 )
+            } else if self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Sync) {
+                (" 1–8 选择 · ↑ 领先 ↓ 落后（含分叉）· 右键 Fetch 更新远端记录", " 1–8 选择 · 右键 Fetch 更新")
             } else {
                 (" ↑↓ 选择 · Enter 确认 · 数字键直选 · Esc 关闭（也可鼠标点击）", " ↑↓ Enter 数字 Esc")
             }
@@ -597,9 +616,14 @@ impl App {
             .filter(|r| matches!(r, ListRow::Repo { .. }))
             .count();
         let stats = self.store.stats(shown);
-        let mut title = format!("仓库 {}", shown);
+        let mut title = format!("仓库 {}", if self.store.filter_active() { shown } else { stats.total });
         if self.store.filter_active() {
             title.push_str(&format!(" / {}", stats.total));
+        }
+        if self.store.sync_filter == SyncFilter::Different {
+            title.push_str(" · 仅差异");
+        } else if self.store.sync_filter != SyncFilter::All {
+            title.push_str(&format!(" · 上游 {}", self.store.sync_filter.label()));
         }
         title.push_str(&format!(" · 排序 {}", self.store.sort.label()));
         if self.store.dirty_only {
@@ -663,10 +687,13 @@ impl App {
                     dirty,
                     ..
                 } => {
-                    let selected_count = repos
-                        .iter()
-                        .filter(|&&i| self.store.selection.contains(&self.store.repos[i].abs_path))
-                        .count();
+                    let (mut selected_count, mut ahead, mut behind) = (0usize, 0usize, 0usize);
+                    for &i in repos.iter() {
+                        let repo = &self.store.repos[i];
+                        selected_count += usize::from(self.store.selection.contains(&repo.abs_path));
+                        ahead += usize::from(repo.ahead > 0);
+                        behind += usize::from(repo.behind > 0);
+                    }
                     let all_selected = !repos.is_empty() && selected_count == repos.len();
                     let some_selected = selected_count > 0 && !all_selected;
                     let marker = if all_selected {
@@ -707,13 +734,16 @@ impl App {
                         text.push_str(&format!("  ✓{}", selected_count));
                     }
                     let avail = row_w.saturating_sub(4 + indent.len() + 2);
-                    let text = truncate(&text, avail.max(1));
+                    let sync = if ahead + behind > 0 {
+                        format!(" ↑{ahead} ↓{behind} 仓")
+                    } else { String::new() };
                     let fg = if is_cursor || is_hover {
                         theme::BRIGHT
                     } else {
                         theme::GROUP_FG
                     };
-                    spans.push(sp_bg(pad_right(&text, avail.max(1)), fg, row_bg));
+                    spans.push(sp_bg(fit(&text, avail.saturating_sub(display_width(&sync))), fg, row_bg));
+                    spans.push(sp_bg(sync, theme::ACCENT, row_bg));
                 }
                 ListRow::Repo { index, depth, .. } => {
                     let repo = &self.store.repos[*index];
@@ -738,14 +768,14 @@ impl App {
                         ("○ ", theme::DIM)
                     };
                     spans.push(sp_bg(dot, dot_color, row_bg));
-                    let compact = row_w < 52;
-                    let indent_w = indent.len();
-                    let branch_w = if compact { 0 } else { 14 };
-                    let sync_w = if compact { 0 } else { 9 };
-                    let path_w = row_w
-                        .saturating_sub(4 + indent_w + 2 + branch_w + sync_w)
-                        .max(6);
-                    let name = fit(&truncate(&repo.name, path_w), path_w);
+                    let avail = row_w.saturating_sub(6 + indent.len());
+                    let (sync, sync_color) = sync_label(repo);
+                    let sync_w = (display_width(&sync) + 1).max(10).min(avail);
+                    let rest = avail - sync_w;
+                    let branch_w = if rest >= 28 { 14 } else { 0 };
+                    let changes = if repo.dirty { format!(" ±{}", repo.change_total()) } else { String::new() };
+                    let path_w = (rest - branch_w).saturating_sub(display_width(&changes));
+                    let name = fit(&repo.name, path_w);
                     let name_color = if repo.error.is_some() {
                         theme::RED
                     } else if is_cursor || is_hover || selected {
@@ -754,26 +784,17 @@ impl App {
                         theme::TEXT
                     };
                     spans.push(sp_bg(name, name_color, row_bg));
-                    if !compact {
-                        let branch = pad_right(&truncate(&repo.branch, branch_w), branch_w);
+                    spans.push(sp_bg(truncate(&changes, rest - branch_w), theme::YELLOW, row_bg));
+                    if branch_w > 0 {
+                        let branch = fit(&format!(" {}", repo.branch), branch_w);
                         let branch_color = if repo.error.is_some() {
                             theme::RED
                         } else {
                             theme::MAGENTA
                         };
                         spans.push(sp_bg(branch, branch_color, row_bg));
-                        let sync = sync_label(repo);
-                        let sync_color = if repo.behind > 0 {
-                            theme::RED
-                        } else if repo.ahead > 0 {
-                            theme::GREEN
-                        } else if repo.dirty && repo.change_total() > 0 {
-                            theme::YELLOW
-                        } else {
-                            theme::MUTED
-                        };
-                        spans.push(sp_bg(pad_left(&truncate(&sync, sync_w), sync_w), sync_color, row_bg));
                     }
+                    spans.push(sp_bg(pad_left(&sync, sync_w), sync_color, row_bg));
                 }
             }
             let line = Line::from(spans);
@@ -851,17 +872,14 @@ impl App {
                     ),
                     None,
                 ));
-                let sync = if repo.ahead == 0 && repo.behind == 0 {
-                    "已同步".to_string()
-                } else {
-                    format!("+{} ahead  -{} behind", repo.ahead, repo.behind)
-                };
-                let sync_color = if repo.behind > 0 {
-                    theme::RED
-                } else if repo.ahead > 0 {
-                    theme::GREEN
-                } else {
-                    theme::MUTED
+                let (label, sync_color) = sync_label(repo);
+                let sync = match repo.sync_state() {
+                    SyncState::Ahead | SyncState::Behind | SyncState::Diverged =>
+                        format!("领先 {} · 落后 {}（本地记录）", repo.ahead, repo.behind),
+                    SyncState::Synced => "已同步（本地记录）".into(),
+                    SyncState::Unknown if repo.branch == "(detached)" => "游离 HEAD，无法比较".into(),
+                    SyncState::Unknown if repo.error.is_none() => "缺少上游记录，尝试 Fetch".into(),
+                    _ => label,
                 };
                 lines.push((kv("sync", &sync, sync_color), None));
                 lines.push((
@@ -1030,8 +1048,8 @@ impl App {
                 ));
                 lines.push((
                     kv(
-                        "领先/落后",
-                        &format!("{} 领先 · {} 落后", ahead, behind),
+                        "提交差距",
+                        &format!("↑{} ↓{}", ahead, behind),
                         if behind > 0 { theme::RED } else { theme::MUTED },
                     ),
                     None,
@@ -1069,7 +1087,9 @@ impl App {
                 ));
             }
             None => {
-                let empty = if let Some(dir) = &self.store.dir_scope {
+                let empty = if self.store.sync_filter != SyncFilter::All {
+                    "没有匹配的仓库，按 Esc 清除上游筛选".to_string()
+                } else if let Some(dir) = &self.store.dir_scope {
                     format!("目录 {} 下没有仓库", dir)
                 } else if self.store.dirty_only && self.store.has_filter() {
                     "没有同时满足过滤与仅改动的仓库".to_string()
@@ -1406,7 +1426,10 @@ impl App {
         frame.render_widget(Line::from(sp(hint, theme::MUTED)), Rect::new(inner.x, inner.bottom() - 2, inner.width, 1));
         self.draw_scrollbar(frame, Rect::new(inner.right() - 1, inner.y + 1, 1, view as u16),
             total, view, scroll, ScrollArea::Confirm);
-        // 按钮行
+        self.draw_confirm_buttons(frame,inner);
+    }
+
+    fn draw_confirm_buttons(&mut self, frame: &mut Frame, inner: Rect) {
         let yes_label = " [y] 确认执行 ";
         let no_label = " [n / Esc] 取消 ";
         let yes_w = display_width(yes_label) as u16;
@@ -1559,20 +1582,7 @@ impl App {
             inner_w = content;
             box_w = (content + 4) as u16;
         } else {
-            let content_w = menu
-                .entries
-                .iter()
-                .map(|e| {
-                    2 + display_width(&e.label)
-                        + if e.hint.is_empty() {
-                            0
-                        } else {
-                            display_width(&e.hint) + 1
-                        }
-                })
-                .max()
-                .unwrap_or(16)
-                .max(16);
+            let content_w = 2 + max_label + if max_hint > 0 { max_hint + 1 } else { 0 };
             let max_content = (term_w as usize).saturating_sub(4).max(24);
             let width = 24usize
                 .max((content_w + 4).min(max_content))
@@ -1683,7 +1693,9 @@ impl App {
                     } else {
                         theme::TEXT
                     };
-                    let hint_w = if max_hint > 0 {
+                    let hint_w = if menu.kind == MenuKind::Sync && content_w < 3 + max_label + max_hint {
+                        0
+                    } else if max_hint > 0 {
                         max_hint.min(content_w.saturating_sub(10).max(4))
                     } else {
                         0
@@ -1801,17 +1813,13 @@ impl App {
     }
 }
 
-fn sync_label(repo: &RepoInfo) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let changes = repo.change_total();
-    if repo.dirty && changes > 0 {
-        parts.push(format!("±{}", changes));
+fn sync_label(repo: &RepoInfo) -> (String, Color) {
+    match repo.sync_state() {
+        SyncState::Ahead => (format!("↑{}", repo.ahead), theme::GREEN),
+        SyncState::Behind => (format!("↓{}", repo.behind), theme::RED),
+        SyncState::Diverged => (format!("↑{} ↓{}", repo.ahead, repo.behind), theme::YELLOW),
+        SyncState::Synced => ("已同步".into(), theme::MUTED),
+        SyncState::NoUpstream => ("无上游".into(), theme::DIM),
+        SyncState::Unknown => ("无法比较".into(), theme::MUTED),
     }
-    if repo.ahead > 0 {
-        parts.push(format!("+{}", repo.ahead));
-    }
-    if repo.behind > 0 {
-        parts.push(format!("-{}", repo.behind));
-    }
-    parts.join(" ")
 }

@@ -1,7 +1,50 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::discover::DiscoverOptions;
-use crate::types::{ListRow, RepoInfo, SortField, SortState};
+use crate::types::{ListRow, RepoInfo, SortField, SortState, SyncState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncFilter {
+    All,
+    Different,
+    Ahead,
+    Behind,
+    Diverged,
+    Synced,
+    NoUpstream,
+    Unknown,
+}
+
+impl SyncFilter {
+    pub const OPTIONS: [(Self, &'static str, &'static str); 8] = [
+        (Self::All, "全部", ""),
+        (Self::Different, "有差距", "@diff"),
+        (Self::Ahead, "领先 ↑", "@ahead"),
+        (Self::Behind, "落后 ↓", "@behind"),
+        (Self::Diverged, "分叉 ↑↓", "@diverged"),
+        (Self::Synced, "已同步", "@synced"),
+        (Self::NoUpstream, "无上游", "@noupstream"),
+        (Self::Unknown, "无法比较", "@unknown"),
+    ];
+
+    pub fn label(self) -> &'static str {
+        Self::OPTIONS.iter().find(|o| o.0 == self).unwrap().1
+    }
+
+    fn matches(self, state: SyncState) -> bool {
+        use SyncState::*;
+        match self {
+            Self::All => true,
+            Self::Different => matches!(state, Ahead | Behind | Diverged),
+            Self::Ahead => matches!(state, Ahead | Diverged),
+            Self::Behind => matches!(state, Behind | Diverged),
+            Self::Diverged => state == Diverged,
+            Self::Synced => state == Synced,
+            Self::NoUpstream => state == NoUpstream,
+            Self::Unknown => state == Unknown,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StoreStats {
@@ -44,6 +87,8 @@ pub struct RepoStore {
     pub selection: HashSet<String>,
     pub sort: SortState,
     pub dirty_only: bool,
+    pub sync_filter: SyncFilter,
+    previous_sync_filter: SyncFilter,
     collapsed: HashSet<String>,
 }
 
@@ -61,6 +106,8 @@ impl RepoStore {
                 desc: false,
             },
             dirty_only: false,
+            sync_filter: SyncFilter::All,
+            previous_sync_filter: SyncFilter::All,
             collapsed: HashSet::new(),
         }
     }
@@ -82,7 +129,7 @@ impl RepoStore {
     }
 
     pub fn filter_active(&self) -> bool {
-        self.has_filter() || self.dirty_only || self.dir_scope.is_some()
+        self.has_filter() || self.dirty_only || self.dir_scope.is_some() || self.sync_filter != SyncFilter::All
     }
 
     pub fn cycle_sort(&mut self) -> SortState {
@@ -115,6 +162,21 @@ impl RepoStore {
     pub fn toggle_sort_dir(&mut self) -> SortState {
         self.sort.desc = !self.sort.desc;
         self.sort
+    }
+
+    pub fn set_sync_filter(&mut self, filter: SyncFilter) {
+        if filter == SyncFilter::Different && self.sync_filter != filter {
+            self.previous_sync_filter = self.sync_filter;
+        }
+        self.sync_filter = filter;
+    }
+
+    pub fn toggle_different(&mut self) {
+        self.set_sync_filter(if self.sync_filter == SyncFilter::Different {
+            self.previous_sync_filter
+        } else {
+            SyncFilter::Different
+        });
     }
 
     pub fn toggle_dirty_only(&mut self) -> bool {
@@ -162,6 +224,21 @@ impl RepoStore {
     }
 
     fn visible_repos(&self) -> impl Iterator<Item = (usize, &RepoInfo)> {
+        self.base_matches().filter(|(_, repo)| self.sync_filter.matches(repo.sync_state()))
+    }
+
+    pub fn sync_counts(&self) -> [usize; SyncFilter::OPTIONS.len()] {
+        let mut counts = [0; SyncFilter::OPTIONS.len()];
+        for (_, repo) in self.base_matches() {
+            let state = repo.sync_state();
+            for (count, (filter, _, _)) in counts.iter_mut().zip(SyncFilter::OPTIONS) {
+                *count += usize::from(filter.matches(state));
+            }
+        }
+        counts
+    }
+
+    fn base_matches(&self) -> impl Iterator<Item = (usize, &RepoInfo)> {
         let tokens: Vec<&str> = self.filter.split_whitespace().collect();
         self.repos.iter().enumerate().filter(move |(_, repo)| {
             if self.dirty_only && !repo.is_dirty_or_error() {
@@ -187,14 +264,13 @@ impl RepoStore {
                     let special = match *token {
                         "@dirty" => Some(repo.is_dirty_or_error()),
                         "@clean" => Some(!repo.is_dirty_or_error()),
-                        "@ahead" => Some(repo.ahead > 0),
-                        "@behind" => Some(repo.behind > 0),
                         "@error" => Some(repo.error.is_some()),
                         "@staged" => Some(repo.staged > 0),
                         "@unstaged" => Some(repo.unstaged > 0),
                         "@untracked" => Some(repo.untracked > 0),
                         "@selected" => Some(self.selection.contains(&repo.abs_path)),
-                        _ => None,
+                        _ => SyncFilter::OPTIONS.iter().find(|o| o.2 == *token)
+                            .map(|o| o.0.matches(repo.sync_state())),
                     };
                     if let Some(ok) = special {
                         if !ok {

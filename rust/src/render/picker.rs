@@ -66,33 +66,23 @@ impl App {
                 Rect::new(list_rect.x, list_rect.y, inner.width, 1),
             );
         } else {
-            let mut scroll = p.scroll;
             let h = list_h.max(1);
-            if p.selected < scroll {
-                scroll = p.selected;
-            } else if p.selected >= scroll + h {
-                scroll = p.selected + 1 - h;
+            if h != p.list_height {
+                p.list_height = h;
+                p.reveal_selected();
             }
-            let max_scroll = p.items.len().saturating_sub(h);
-            if scroll > max_scroll {
-                scroll = max_scroll;
-            }
-            p.scroll = scroll;
-            p.list_height = h;
-            p.scroll_max = max_scroll;
-            let hover_idx = match &self.hover {
-                Some(HitId::PickerItem(i)) => Some(*i),
-                _ => None,
-            };
+            p.scroll_max = p.items.len().saturating_sub(h);
+            p.scroll = p.scroll.min(p.scroll_max);
+            let scroll = p.scroll;
             for vis in 0..h {
                 let idx = scroll + vis;
                 let Some(item) = p.items.get(idx) else { break };
                 let is_sel = idx == p.selected;
-                let is_hover = hover_idx == Some(idx);
-                let bg = if is_sel && !item.disabled {
+                let is_hover = self.hover == Some(HitId::PickerSlot(vis)) && !item.disabled;
+                let bg = if is_hover {
+                    theme::HOVER_BUTTON_BG
+                } else if is_sel && !item.disabled {
                     theme::CURSOR_BG
-                } else if is_hover && !item.disabled {
-                    theme::HOVER_BG
                 } else {
                     theme::OVERLAY_BG
                 };
@@ -100,12 +90,14 @@ impl App {
                     "▸ "
                 } else if item.active {
                     "● "
+                } else if is_hover {
+                    "› "
                 } else {
                     "  "
                 };
                 let marker_color = if is_sel && !item.disabled {
                     theme::BRIGHT
-                } else if item.active {
+                } else if item.active || is_hover {
                     theme::ACCENT
                 } else {
                     theme::DIM
@@ -158,7 +150,7 @@ impl App {
                 );
                 self.hit_regions.push(HitRegion {
                     rect: Rect::new(list_rect.x, y, inner.width, 1),
-                    id: HitId::PickerItem(idx),
+                    id: HitId::PickerSlot(vis),
                 });
             }
             if inner.width > 0 {

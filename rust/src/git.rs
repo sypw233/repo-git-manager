@@ -89,7 +89,7 @@ fn child_job(child: &std::process::Child) -> Option<std::os::windows::io::OwnedH
     }
 }
 
-fn run_piped(cmd: &mut Command, timeout: Duration, limit: u64) -> io::Result<(bool, Vec<u8>, Vec<u8>)> {
+pub(crate) fn run_piped(cmd: &mut Command, timeout: Duration, limit: u64) -> io::Result<(bool, Vec<u8>, Vec<u8>)> {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(cmd, 0);
     let deadline = Instant::now() + timeout;
@@ -128,6 +128,7 @@ pub struct StatusData {
     pub branch: String,
     pub head: String,
     pub upstream: String,
+    pub comparison_known: bool,
     pub ahead: u32,
     pub behind: u32,
     pub staged: u32,
@@ -164,11 +165,12 @@ pub fn parse_status_v2(output: &str) -> StatusData {
                 data.upstream = u.trim().to_string();
             } else if let Some(ab) = rest.strip_prefix("branch.ab ") {
                 let mut parts = ab.split_whitespace();
-                if let Some(a) = parts.next() {
-                    data.ahead = a.trim_start_matches('+').parse().unwrap_or(0);
-                }
-                if let Some(b) = parts.next() {
-                    data.behind = b.trim_start_matches('-').parse().unwrap_or(0);
+                let ahead = parts.next().and_then(|s| s.strip_prefix('+')?.parse().ok());
+                let behind = parts.next().and_then(|s| s.strip_prefix('-')?.parse().ok());
+                if let (Some(a), Some(b)) = (ahead, behind) {
+                    data.ahead = a;
+                    data.behind = b;
+                    data.comparison_known = true;
                 }
             }
             continue;
@@ -264,6 +266,7 @@ pub fn read_repo_status(root_abs: &str, abs_path: &str) -> RepoInfo {
             "status",
             "--porcelain=v2",
             "--branch",
+            "--ahead-behind",
             "--untracked-files=all",
             "-z",
         ],
@@ -316,6 +319,7 @@ pub fn read_repo_status(root_abs: &str, abs_path: &str) -> RepoInfo {
         branch: status.branch,
         head: status.head,
         upstream: status.upstream,
+        comparison_known: status.comparison_known,
         ahead: status.ahead,
         behind: status.behind,
         staged: status.staged,
@@ -554,6 +558,26 @@ mod tests {
             assert!(result.ok, "{args:?}: {}", result.stderr);
             result.stdout
         }
+    }
+
+    #[test]
+    fn upstream_requires_a_real_comparison_even_when_counts_are_zero() {
+        use crate::types::SyncState;
+        let repo = TestRepo::new();
+        let status = || read_repo_status(repo.path(), repo.path());
+        repo.run(&["commit", "--allow-empty", "-m", "base"]);
+        assert_eq!(status().sync_state(), SyncState::NoUpstream);
+        repo.run(&["remote", "add", "origin", "."]);
+        let upstream = "refs/remotes/origin/base";
+        repo.run(&["update-ref", upstream, "HEAD"]);
+        repo.run(&["branch", "--set-upstream-to=origin/base"]);
+        repo.run(&["config", "status.aheadBehind", "false"]);
+        assert_eq!(status().sync_state(), SyncState::Synced);
+        repo.run(&["commit", "--allow-empty", "-m", "one"]);
+        assert_eq!(status().sync_state(), SyncState::Ahead);
+        repo.run(&["update-ref", "-d", upstream]);
+        assert_eq!(status().sync_state(), SyncState::Unknown);
+        assert!(!parse_status_v2("# branch.ab +? -?\0").comparison_known);
     }
 
     #[test]

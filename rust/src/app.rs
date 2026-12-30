@@ -23,7 +23,7 @@ use crate::diff::load_file_diff;
 use crate::discover::{map_pool, spawn_load_repos, DiscoverOptions, LoadMessage};
 use crate::git::{commit_selected, load_remote_for, read_repo_status};
 use crate::refs::{list_branches, list_commits, BranchList};
-use crate::store::RepoStore;
+use crate::store::{RepoStore, SyncFilter};
 use crate::theme;
 use crate::types::{
     ActionId, BatchResult, ChangedFile, FileDiff, ListRow, RepoInfo, SortField,
@@ -63,7 +63,7 @@ pub enum HitId {
     BatchItem(usize),
     ConfirmYes,
     ConfirmNo,
-    PickerItem(usize),
+    PickerSlot(usize),
     PickerBtn(String),
     ResultBtn(&'static str),
     HelpBtn(&'static str),
@@ -76,7 +76,7 @@ pub enum HitId {
     CommitSubmit,
     CommitCancel,
     CommitInput,
-    SettingsRow(usize),
+    SettingsSlot(usize),
     SettingsRefreshModels,
     SettingsClose,
 }
@@ -106,6 +106,10 @@ pub enum SettingField {
     DefaultSortDesc,
     DefaultDirtyOnly,
     AutoRemote,
+    AutoCheckUpdates,
+    CheckUpdates,
+    InstallUpdate,
+    CopyReleaseUrl,
     SyncOutput,
     LowBandwidth,
     DimPopups,
@@ -114,7 +118,7 @@ pub enum SettingField {
 }
 
 impl SettingField {
-    pub const ALL: [SettingField; 14] = [
+    pub const ALL: [SettingField; 18] = [
         SettingField::AcpCommand,
         SettingField::AcpTimeout,
         SettingField::AcpModel,
@@ -124,6 +128,10 @@ impl SettingField {
         SettingField::DefaultSortDesc,
         SettingField::DefaultDirtyOnly,
         SettingField::AutoRemote,
+        SettingField::AutoCheckUpdates,
+        SettingField::CheckUpdates,
+        SettingField::InstallUpdate,
+        SettingField::CopyReleaseUrl,
         SettingField::SyncOutput,
         SettingField::LowBandwidth,
         SettingField::DimPopups,
@@ -141,6 +149,10 @@ impl SettingField {
             SettingField::DefaultSortDesc => "默认排序方向",
             SettingField::DefaultDirtyOnly => "启动仅看改动",
             SettingField::AutoRemote => "自动获取远端",
+            SettingField::AutoCheckUpdates => "自动检查更新",
+            SettingField::CheckUpdates => "立即检查更新",
+            SettingField::InstallUpdate => "安装更新",
+            SettingField::CopyReleaseUrl => "复制发布链接",
             SettingField::SyncOutput => "同步更新",
             SettingField::LowBandwidth => "低带宽模式",
             SettingField::DimPopups => "大弹窗压暗背景",
@@ -203,6 +215,7 @@ pub struct InputState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuKind {
     Sort,
+    Sync,
     Overflow,
     Context,
 }
@@ -220,6 +233,7 @@ pub enum MenuAction {
     Toolbar(String),
     SortField(SortField),
     SortDir(bool),
+    Sync(SyncFilter),
     ContextGit(ActionId),
     ContextOpenDiff,
     ContextRefresh,
@@ -370,6 +384,9 @@ pub use pages::*;
 
 #[derive(Debug)]
 pub enum AppEvent {
+    UpdateChecked(Result<(crate::update::Release, Duration), &'static str>),
+    UpdateProgress(u8),
+    UpdateReady(Result<crate::update::Prepared, &'static str>),
     Load { seq: u64, msg: LoadMessage },
     BatchProgress { done: usize, total: usize },
     BatchDone { results: Vec<BatchResult> },
@@ -425,6 +442,7 @@ pub struct App {
     pub concurrency: usize,
     pub config: Config,
     pub settings: SettingsState,
+    pub update: crate::update::State,
     pub mode: Mode,
     pub rows: Vec<ListRow>,
     pub cursor: usize,
@@ -513,6 +531,8 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
                 ("鼠标滚轮 / 拖动滚动条", "滚动列表（不移动光标）"),
                 ("工具栏按钮", "列表顶部单行自适应按钮；窄屏自动收进 [更多 ▾] 下拉菜单，排序按钮点击弹出下拉选择"),
                 ("D 或工具栏 [仅改动]", "切换仅显示有改动/错误的仓库（过滤、仅看目录时自动展开）"),
+                ("E 或工具栏 [仅差异]", "只看领先、落后或分叉的仓库，再按恢复之前的上游筛选。右键 Fetch 更新上游记录"),
+                ("R 或工具栏 [上游]", "按当前分支与本地上游记录的差距筛选。↑ 领先、↓ 落后，均为提交数。目录行统计仓库数。用右键 Fetch 更新远端记录"),
                 ("工具栏折叠切换按钮", "一键全折叠 / 全展开；z 折叠当前目录，键盘 Z / X 仍可用"),
                 ("输入框按钮", "输入框右侧 [确认 Enter] [取消/清除 Esc] 可点击提交或取消"),
                 ("详情文本选择", "在详情面板按住鼠标左键拖动选择文本，选区高亮显示；Esc 清除选区"),
@@ -527,7 +547,7 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
                 ("→ 或 l", "展开当前目录 / 进入子项"),
                 ("z", "切换当前目录折叠状态"),
                 ("Z / X", "全部折叠 / 全部展开"),
-                ("点击 ▸/▾ 或双击目录", "切换折叠；过滤/仅改动/仅看目录时自动展开"),
+                ("点击 ▸/▾ 或双击目录", "切换折叠，筛选期间自动展开"),
             ],
         ),
         (
@@ -538,6 +558,8 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
                 ("-关键词", "排除包含该关键词的仓库"),
                 ("@dirty / @clean", "有改动或错误 / 干净仓库"),
                 ("@ahead / @behind / @error", "领先 / 落后 / 读取失败"),
+                ("@diff / @diverged / @synced", "有差距 / 双向分叉 / 已同步。分叉同时匹配领先和落后"),
+                ("@noupstream / @unknown", "无上游 / 无法比较（游离 HEAD、上游引用缺失或读取失败）"),
                 ("@staged / @unstaged / @untracked", "有暂存 / 未暂存 / 未跟踪改动"),
                 ("@selected", "只显示已勾选仓库"),
                 ("Esc", "清除过滤（过滤时目录自动展开）"),
@@ -557,7 +579,7 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
             vec![
                 ("o 或工具栏 [打开 o]", "在应用内切换扫描根目录，无需退出重开"),
                 ("输入路径", "支持绝对路径、相对当前根目录路径、~/ 开头路径；Tab 补全目录名，Ctrl+U 清空输入"),
-                ("Enter 或 [打开 Enter]", "验证并切换目录，自动清空过滤/仅改动/仅看目录/选择并重新扫描"),
+                ("Enter 或 [打开 Enter]", "验证并切换目录，清空所有筛选和勾选后重新扫描"),
                 ("Esc 或 [取消 Esc]", "取消切换，保持当前目录"),
             ],
         ),
@@ -586,6 +608,7 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
                 ("配置文件", "保存至 ~/.config/repo-git-manager/config.json（RGM_CONFIG 可覆盖路径）；RGM_ACP_COMMAND / RGM_ACP_TIMEOUT / RGM_CONCURRENCY 环境变量优先"),
                 ("设置弹窗操作", "↑↓ 选择 · Enter 编辑/切换 · Space 切换开关 · r 刷新模型列表 · Esc 关闭；支持鼠标点击、滚轮和按钮"),
                 ("显示与性能", "同步更新默认对 ≥1 KiB 的帧发送 DEC 2026。低带宽模式将连续交互限制到 30 帧/秒并关闭装饰效果。危险确认始终压暗背景。"),
+                ("安装更新", "按 , 进入设置，选择「立即检查更新」和「安装更新」。按 y 确认后下载并校验当前平台的正式版，替换程序，重启生效。自动检查每天一次。"),
                 ("F12 或设置中的渲染诊断", "查看上一帧的输出量、同步标记和应用耗时。按 Esc 或点击关闭"),
             ],
         ),
@@ -629,6 +652,7 @@ impl App {
             opts,
             concurrency,
             config,
+            update: Default::default(),
             settings: SettingsState {
                 selected: 0,
                 scroll: 0,
@@ -777,6 +801,9 @@ impl App {
     }
 
     pub fn rebuild_rows(&mut self) {
+        if let Some(menu) = self.menu.as_mut().filter(|m| m.kind == MenuKind::Sync) {
+            menu.entries = Self::sync_entries(&self.store);
+        }
         let prev_key = self
             .cursor_key
             .clone()
@@ -848,7 +875,7 @@ impl App {
 
     fn toggle_collapse_dir(&mut self, dir: &str) {
         if self.store.filter_active() {
-            self.show_toast("过滤/仅改动/仅看目录模式下自动展开", theme::MUTED);
+            self.show_toast("筛选期间目录自动展开", theme::MUTED);
             return;
         }
         self.store.toggle_collapse(dir);
@@ -925,7 +952,11 @@ impl App {
     }
 
     fn clear_filter_or_selection(&mut self) {
-        if self.store.dir_scope.is_some() {
+        if self.store.sync_filter != SyncFilter::All {
+            self.store.set_sync_filter(SyncFilter::All);
+            self.rebuild_rows();
+            self.show_toast("已清除上游筛选", theme::MUTED);
+        } else if self.store.dir_scope.is_some() {
             self.store.dir_scope = None;
             self.rebuild_rows();
             self.show_toast("已清除仅看目录", theme::MUTED);
@@ -952,18 +983,29 @@ impl App {
         self.set_status(&format!("排序：{}", sort.label()), theme::ACCENT);
     }
 
+    fn toggle_different(&mut self) {
+        self.store.toggle_different();
+        self.refresh_sync_filter();
+    }
+
+    fn refresh_sync_filter(&mut self) {
+        self.rebuild_rows();
+        let label = self.store.sync_filter.label();
+        self.set_status(&format!("上游筛选 · {label} · 右键 Fetch 更新远端记录"), theme::ACCENT);
+    }
+
     fn toggle_dirty_only(&mut self) {
         let on = self.store.toggle_dirty_only();
         self.rebuild_rows();
         self.show_toast(
-            if on { "仅显示有改动/错误的仓库" } else { "已显示全部仓库" },
+            if on { "仅显示有改动/错误的仓库" } else { "已关闭仅改动" },
             theme::ACCENT,
         );
     }
 
     fn toggle_collapse_all(&mut self) {
         if self.store.filter_active() {
-            self.show_toast("过滤/仅改动/仅看目录模式下自动展开", theme::MUTED);
+            self.show_toast("筛选期间目录自动展开", theme::MUTED);
             return;
         }
         if self.store.collapsed_count() > 0 {
@@ -981,9 +1023,9 @@ impl App {
         vec![
             ("filter".to_string(), "过滤 /".to_string(), false, false),
             (
-                "sort".to_string(),
-                format!("排序 {} ▾", self.store.sort.label()),
-                self.menu.as_ref().map(|m| m.kind == MenuKind::Sort).unwrap_or(false),
+                "different".to_string(),
+                "仅差异 E".to_string(),
+                self.store.sync_filter == SyncFilter::Different,
                 false,
             ),
             (
@@ -992,10 +1034,25 @@ impl App {
                 self.store.dirty_only,
                 false,
             ),
+            (
+                "sync".to_string(),
+                "上游 R ▾".to_string(),
+                !matches!(self.store.sync_filter, SyncFilter::All | SyncFilter::Different)
+                    || self.menu.as_ref().is_some_and(|m| m.kind == MenuKind::Sync),
+                false,
+            ),
+            (
+                "sort".to_string(),
+                format!("排序 {} ▾", self.store.sort.label()),
+                self.menu.as_ref().map(|m| m.kind == MenuKind::Sort).unwrap_or(false),
+                false,
+            ),
             ("select_all".to_string(), "全选 a".to_string(), false, false),
             (
                 "clear".to_string(),
-                if self.store.has_filter() || self.store.dir_scope.is_some() {
+                if self.store.sync_filter != SyncFilter::All {
+                    "清上游筛选 Esc".to_string()
+                } else if self.store.has_filter() || self.store.dir_scope.is_some() {
                     "清过滤 Esc".to_string()
                 } else if !self.store.selection.is_empty() {
                     "清选择 Esc".to_string()
@@ -1031,6 +1088,8 @@ impl App {
         }
         match key {
             "filter" => self.open_filter_input(),
+            "different" => self.toggle_different(),
+            "sync" => self.open_sync_popup(),
             "sort" => self.open_sort_popup(),
             "dirty" => self.toggle_dirty_only(),
             "select_all" => {
@@ -1105,6 +1164,7 @@ impl App {
         self.store.filter.clear();
         self.store.dir_scope = None;
         self.store.dirty_only = false;
+        self.store.set_sync_filter(SyncFilter::All);
         self.store.selection.clear();
         self.pending_remote.clear();
         self.mode = Mode::List;
@@ -1303,6 +1363,31 @@ impl App {
         }
     }
 
+    fn sync_entries(store: &RepoStore) -> Vec<MenuEntry> {
+        SyncFilter::OPTIONS.into_iter().zip(store.sync_counts()).enumerate()
+            .map(|(i, ((filter, label, token), count))| {
+                MenuEntry::item(
+                    &format!("{}. {} ({})", i + 1, label, count), token,
+                    MenuAction::Sync(filter), true, false, filter == store.sync_filter,
+                )
+            }).collect()
+    }
+
+    fn open_sync_popup(&mut self) {
+        let x = self.hit_regions.iter()
+            .find(|r| matches!(&r.id, HitId::Toolbar(key) if key == "sync"))
+            .map_or(self.more_button_x, |r| r.rect.x);
+        let entries = Self::sync_entries(&self.store);
+        let selected = entries.iter().position(|e| e.active).unwrap_or(0);
+        self.menu = Some(MenuState {
+            kind: MenuKind::Sync,
+            title: "上游差距 · 本地记录".into(),
+            summary: String::new(),
+            entries, selected, scroll: 0, x, y: 2,
+            box_rect: Rect::default(), visible_rows: SyncFilter::OPTIONS.len(), ctx: None,
+        });
+    }
+
     fn open_sort_popup(&mut self) {
         let mut entries = Vec::new();
         let fields = SortField::ALL;
@@ -1365,6 +1450,7 @@ impl App {
             "help" => "帮助操作",
             _ => "更多操作",
         };
+        let buttons = (prefix == "toolbar").then(|| self.toolbar_buttons_list());
         let entries: Vec<MenuEntry> = hidden
             .iter()
             .map(|(key, label)| {
@@ -1379,7 +1465,7 @@ impl App {
                     MenuAction::Toolbar(full),
                     true,
                     key == "quit",
-                    false,
+                    buttons.as_ref().is_some_and(|items| items.iter().any(|(k, _, active, _)| k == key && *active)),
                 )
             })
             .collect();
@@ -1485,6 +1571,10 @@ impl App {
                 } else {
                     self.dispatch_toolbar(&key);
                 }
+            }
+            MenuAction::Sync(filter) => {
+                self.store.set_sync_filter(filter);
+                self.refresh_sync_filter();
             }
             MenuAction::SortField(field) => {
                 self.store.set_sort(field, None);
@@ -1909,12 +1999,22 @@ impl App {
     }
 
     fn confirm_yes(&mut self) {
+        if matches!(self.update.install, crate::update::Install::Confirm(_)) {
+            self.start_install();
+            return;
+        }
         let Some(confirm) = self.confirm.take() else { return };
         self.mode = Mode::List;
         self.start_batch(confirm.action, &confirm.arg, confirm.targets, confirm.skip_unavailable, confirm.prechecked);
     }
 
     fn confirm_no(&mut self) {
+        if matches!(self.update.install, crate::update::Install::Confirm(_)) {
+            self.update.install = crate::update::Install::Idle;
+            self.mode = Mode::Settings;
+            self.hover = None;
+            return;
+        }
         if let Some(confirm) = self.confirm.take() {
             self.mode = confirm.origin;
             self.hover = None;
@@ -2060,6 +2160,10 @@ impl App {
 
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
+        if self.config.auto_check_updates && self.update.can_check() && self.update.next_check.is_some_and(|due| Instant::now() >= due) {
+            self.check_updates(false);
+            changed = true;
+        }
         if let Some(toast) = &self.toast {
             if Instant::now() >= toast.expires_at {
                 self.toast = None;
@@ -2084,6 +2188,9 @@ impl App {
 
     fn handle_app_event(&mut self, ev: AppEvent) {
         match ev {
+            AppEvent::UpdateChecked(result) => self.finish_update_check(result),
+            AppEvent::UpdateProgress(percent) => self.update.install = crate::update::Install::Downloading(percent),
+            AppEvent::UpdateReady(result) => self.finish_install(result),
             AppEvent::Load { seq, msg } => {
                 if seq != self.load_seq {
                     return;
@@ -2566,7 +2673,7 @@ impl App {
             KeyCode::Char('g') => self.menu_edge(false),
             KeyCode::Char('G') => self.menu_edge(true),
             KeyCode::Enter | KeyCode::Char('\n') => self.menu_confirm(),
-            KeyCode::Char(c) if c.is_ascii_digit() => {
+            KeyCode::Char(c @ '1'..='9') => {
                 if let Some(menu) = self.menu.as_ref() {
                     if menu.kind != MenuKind::Context {
                         let idx = (c as u8 - b'1') as usize;
@@ -2733,11 +2840,13 @@ impl App {
             KeyCode::Char(',') => self.open_settings(),
             KeyCode::Char('/') => self.open_filter_input(),
             KeyCode::Char('D') => self.toggle_dirty_only(),
+            KeyCode::Char('E') => self.toggle_different(),
+            KeyCode::Char('R') => self.open_sync_popup(),
             KeyCode::Char('s') => self.cycle_sort(),
             KeyCode::Char('S') => self.toggle_sort_dir(),
             KeyCode::Char('Z') => {
                 if self.store.filter_active() {
-                    self.show_toast("过滤/仅改动/仅看目录模式下自动展开", theme::MUTED);
+                    self.show_toast("筛选期间目录自动展开", theme::MUTED);
                 } else {
                     self.store.collapse_all();
                     self.rebuild_rows();
@@ -2919,6 +3028,11 @@ impl App {
     }
 
     fn handle_confirm_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => return self.confirm_yes(),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => return self.confirm_no(),
+            _ => {}
+        }
         let Some(c) = self.confirm.as_mut() else { return };
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => c.scroll = c.scroll.saturating_sub(1),
@@ -2927,8 +3041,6 @@ impl App {
             KeyCode::PageDown => c.scroll = (c.scroll + c.view_h).min(c.max_scroll),
             KeyCode::Home | KeyCode::Char('g') => c.scroll = 0,
             KeyCode::End | KeyCode::Char('G') => c.scroll = c.max_scroll,
-            KeyCode::Char('y') | KeyCode::Char('Y') => self.confirm_yes(),
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.confirm_no(),
             _ => {}
         }
     }
@@ -3006,22 +3118,6 @@ impl App {
                 }
             }
         }
-        if let Some(p) = self.picker.as_mut() {
-            if let Some(HitId::PickerItem(idx)) = &hit {
-                if let Some(item) = p.items.get(*idx) {
-                    if !item.disabled {
-                        moved |= p.selected != *idx;
-                        p.selected = *idx;
-                        let h = p.list_height.max(1);
-                        if p.selected < p.scroll {
-                            p.scroll = p.selected;
-                        } else if p.selected >= p.scroll + h {
-                            p.scroll = p.selected + 1 - h;
-                        }
-                    }
-                }
-            }
-        }
         // 列表行 hover（区分 checkbox / fold 区域）
         let new_hover = match &hit {
             Some(HitId::ListRow(idx)) => {
@@ -3070,7 +3166,7 @@ impl App {
             Some(HitId::ResultBtn(k)) => Some(HitId::ResultBtn(k)),
             Some(HitId::HelpBtn(k)) => Some(HitId::HelpBtn(k)),
             Some(HitId::PickerBtn(k)) => Some(HitId::PickerBtn(k.clone())),
-            Some(HitId::SettingsRow(i)) => Some(HitId::SettingsRow(*i)),
+            Some(HitId::SettingsSlot(i)) => Some(HitId::SettingsSlot(*i)),
             Some(HitId::SettingsRefreshModels) => Some(HitId::SettingsRefreshModels),
             Some(HitId::SettingsClose) => Some(HitId::SettingsClose),
             Some(HitId::InputConfirm) => Some(HitId::InputConfirm),
@@ -3080,7 +3176,7 @@ impl App {
             Some(HitId::BatchItem(i)) => Some(HitId::BatchItem(*i)),
             Some(HitId::ConfirmYes) => Some(HitId::ConfirmYes),
             Some(HitId::ConfirmNo) => Some(HitId::ConfirmNo),
-            Some(HitId::PickerItem(i)) => Some(HitId::PickerItem(*i)),
+            Some(HitId::PickerSlot(i)) => Some(HitId::PickerSlot(*i)),
             Some(HitId::MenuItem(i)) => Some(HitId::MenuItem(*i)),
             Some(HitId::Toast) => Some(HitId::Toast),
             _ => None,
@@ -3179,17 +3275,12 @@ impl App {
                 return;
             }
             match hit {
-                Some(HitId::PickerItem(idx)) => {
-                    let enabled = self
-                        .picker
-                        .as_ref()
-                        .and_then(|p| p.items.get(idx))
-                        .map(|it| !it.disabled)
-                        .unwrap_or(false);
-                    if enabled {
-                        if let Some(p) = self.picker.as_mut() {
-                            p.selected = idx;
-                        }
+                Some(HitId::PickerSlot(slot)) => {
+                    let Some(p) = self.picker.as_mut() else { return };
+                    let idx = p.scroll + slot;
+                    if p.items.get(idx).is_some_and(|it| !it.disabled) {
+                        p.selected = idx;
+                        self.hover = None;
                         self.picker_confirm();
                     }
                 }
@@ -3219,9 +3310,14 @@ impl App {
             let hit = self.hit_at(x, y);
             let in_box = rect_contains(self.settings.box_rect, x, y);
             match hit {
-                Some(HitId::SettingsRow(idx)) => {
+                Some(HitId::SettingsSlot(slot)) => {
+                    let idx = self.settings.scroll + slot;
+                    let Some(&field) = SettingField::ALL.get(idx) else { return };
+                    if self.setting_disabled(field) {
+                        return;
+                    }
                     self.settings.selected = idx;
-                    self.ensure_settings_visible();
+                    self.hover = None;
                     self.activate_setting_row();
                 }
                 Some(HitId::SettingsRefreshModels) => self.open_model_picker(),
@@ -3311,20 +3407,6 @@ impl App {
             Some(HitId::ResultBtn(key)) => self.dispatch_result_button(key),
             Some(HitId::HelpBtn(key)) => self.dispatch_help_button(key),
             Some(HitId::PickerBtn(id)) => self.handle_picker_button(&id),
-            Some(HitId::PickerItem(idx)) => {
-                let enabled = self
-                    .picker
-                    .as_ref()
-                    .and_then(|p| p.items.get(idx))
-                    .map(|it| !it.disabled)
-                    .unwrap_or(false);
-                if enabled {
-                    if let Some(p) = self.picker.as_mut() {
-                        p.selected = idx;
-                    }
-                    self.picker_confirm();
-                }
-            }
             Some(HitId::MenuItem(_)) => {}
             Some(HitId::Toast) => self.toast = None,
             _ => {}
@@ -3494,9 +3576,11 @@ impl App {
             self.menu_move(dir);
             return;
         }
-        if self.picker.is_some() {
-            let dir = if delta < 0 { -1 } else { 1 };
-            self.picker_move(dir);
+        if let Some(p) = self.picker.as_mut() {
+            if rect_contains(p.box_rect, x, y) {
+                p.scroll = p.scroll.saturating_add_signed(delta).min(p.scroll_max);
+            }
+            self.handle_mouse_move(x, y);
             return;
         }
         if self.input.is_some() {
@@ -3543,18 +3627,11 @@ impl App {
                 self.batch.ensure_visible(total);
             }
             Mode::Settings => {
-                let len = SettingField::ALL.len() as isize;
-                let h = self.settings.view_h.max(1) as isize;
-                let max = (len - h).max(0);
-                let next = (self.settings.scroll as isize + delta).clamp(0, max) as usize;
-                self.settings.scroll = next;
-                if self.settings.selected < next {
-                    self.settings.selected = next;
+                if rect_contains(self.settings.box_rect, x, y) {
+                    let s = &mut self.settings;
+                    s.scroll = s.scroll.saturating_add_signed(delta).min(s.max_scroll);
                 }
-                let bottom = next + self.settings.view_h.max(1) - 1;
-                if self.settings.selected > bottom {
-                    self.settings.selected = bottom;
-                }
+                self.handle_mouse_move(x, y);
             }
             _ => {}
         }
@@ -3607,10 +3684,9 @@ impl App {
                 self.batch.scroll = (ratio * max as f32).round() as usize;
             }
             ScrollArea::Picker => {
+                self.hover = None;
                 if let Some(p) = self.picker.as_mut() {
-                    let max_scroll = p.scroll_max;
-                    p.scroll = (ratio * max_scroll as f32).round() as usize;
-                    p.selected = p.selected.clamp(p.scroll, p.scroll + p.list_height.saturating_sub(1));
+                    p.scroll = (ratio * p.scroll_max as f32).round() as usize;
                 }
             }
             ScrollArea::Menu => {
@@ -3621,17 +3697,8 @@ impl App {
                 }
             }
             ScrollArea::Settings => {
-                let len = SettingField::ALL.len();
-                let h = self.settings.view_h.max(1);
-                let max = len.saturating_sub(h);
-                self.settings.scroll = (ratio * max as f32).round() as usize;
-                if self.settings.selected < self.settings.scroll {
-                    self.settings.selected = self.settings.scroll;
-                }
-                let bottom = self.settings.scroll + h - 1;
-                if self.settings.selected > bottom {
-                    self.settings.selected = bottom.min(len.saturating_sub(1));
-                }
+                self.hover = None;
+                self.settings.scroll = (ratio * self.settings.max_scroll as f32).round() as usize;
             }
         }
     }

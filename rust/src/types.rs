@@ -14,6 +14,7 @@ pub struct RepoInfo {
     pub branch: String,
     pub head: String,
     pub upstream: String,
+    pub comparison_known: bool,
     pub ahead: u32,
     pub behind: u32,
     pub staged: u32,
@@ -32,12 +33,39 @@ pub struct RepoInfo {
 }
 
 impl RepoInfo {
+    pub fn sync_state(&self) -> SyncState {
+        if self.error.is_some() || self.branch == "(detached)" {
+            SyncState::Unknown
+        } else if self.upstream.is_empty() {
+            SyncState::NoUpstream
+        } else if !self.comparison_known {
+            SyncState::Unknown
+        } else {
+            match (self.ahead, self.behind) {
+                (0, 0) => SyncState::Synced,
+                (_, 0) => SyncState::Ahead,
+                (0, _) => SyncState::Behind,
+                _ => SyncState::Diverged,
+            }
+        }
+    }
+
     pub fn change_total(&self) -> u32 {
         self.staged + self.unstaged + self.untracked
     }
     pub fn is_dirty_or_error(&self) -> bool {
         self.dirty || self.error.is_some()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncState {
+    Ahead,
+    Behind,
+    Diverged,
+    Synced,
+    NoUpstream,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

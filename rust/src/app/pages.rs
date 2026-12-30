@@ -53,6 +53,15 @@ pub struct PickerState {
 }
 
 impl PickerState {
+    pub fn reveal_selected(&mut self) -> bool {
+        let old = self.scroll;
+        self.scroll = old.clamp(
+            (self.selected + 1).saturating_sub(self.list_height.max(1)),
+            self.selected,
+        );
+        old != self.scroll
+    }
+
     pub(super) fn set_branches(&mut self, lists: Vec<BranchList>) {
         self.loading = false;
         self.items = branch_items(&lists);

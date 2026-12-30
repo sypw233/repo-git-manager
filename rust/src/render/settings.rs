@@ -96,7 +96,7 @@ impl App {
         self.settings.box_rect = box_rect;
         clear_popup(frame, box_rect);
         let blk = block(
-            "设置 · repo-git-manager",
+            concat!("设置 · v", env!("CARGO_PKG_VERSION")),
             theme::ACCENT,
             theme::OVERLAY_BG,
             BorderType::Double,
@@ -118,7 +118,7 @@ impl App {
             .style(Style::default().bg(theme::OVERLAY_BG)),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
-        let header = " 设置项（↑↓ 选择 · Enter 编辑/切换 · 模型列表通过 ACP 获取）";
+        let header = " 设置项 · 点击或 Enter 编辑/切换 · ↑↓ 选择 · 滚轮浏览";
         frame.render_widget(
             Paragraph::new(Line::from(vec![sp(
                 truncate(header, inner_w),
@@ -129,38 +129,54 @@ impl App {
         );
         let rows_y = inner.y + 2;
         let rows_h = inner_h.saturating_sub(5).max(1);
-        self.settings.view_h = rows_h;
         let fields = SettingField::ALL;
-        self.ensure_settings_visible();
+        if self.settings.view_h != rows_h {
+            self.settings.view_h = rows_h;
+            self.ensure_settings_visible();
+        }
+        self.settings.max_scroll = fields.len().saturating_sub(rows_h);
+        self.settings.scroll = self.settings.scroll.min(self.settings.max_scroll);
         let scroll = self.settings.scroll;
         let has_scrollbar = fields.len() > rows_h && inner.width > 4;
         let content_w = inner_w
             .saturating_sub(if has_scrollbar { 1 } else { 0 })
             .max(1);
         let label_w = 16usize.min(content_w.saturating_sub(6)).max(6);
+        let mut hover_field = None;
         for vis in 0..rows_h {
             let idx = scroll + vis;
             let Some(&field) = fields.get(idx) else { break };
             let row_y = rows_y + vis as u16;
             let selected = idx == self.settings.selected;
-            let hovered = matches!(&self.hover, Some(HitId::SettingsRow(i)) if *i == idx);
-            let bg = if selected {
-                theme::HOVER_BG
-            } else if hovered {
-                theme::PANEL
+            let hovered =
+                self.hover == Some(HitId::SettingsSlot(vis)) && !self.setting_disabled(field);
+            if hovered {
+                hover_field = Some(field);
+            }
+            let bg = if hovered {
+                theme::HOVER_BUTTON_BG
+            } else if selected {
+                theme::CURSOR_BG
             } else {
                 theme::OVERLAY_BG
             };
-            let marker = if selected { "▸ " } else { "  " };
-            let marker_color = if selected { theme::ACCENT } else { theme::DIM };
+            let marker = match (selected, hovered) {
+                (true, _) => "▸ ",
+                (_, true) => "› ",
+                _ => "  ",
+            };
             let label = pad_right(field.label(), label_w);
             let value = self.setting_value(field);
             let hint = self.setting_hint(field);
             let mut spans: Vec<Span> = vec![
-                sp_bg(marker, marker_color, bg),
+                sp_bg(marker, theme::ACCENT, bg),
                 sp_bg(
                     label,
-                    if selected { theme::BRIGHT } else { theme::TEXT },
+                    if selected || hovered {
+                        theme::BRIGHT
+                    } else {
+                        theme::TEXT
+                    },
                     bg,
                 ),
                 sp_bg("  ", theme::MUTED, bg),
@@ -170,7 +186,7 @@ impl App {
             let value_w = display_width(&value).min(avail.max(1));
             let value_text = fit(&truncate(&value, avail.max(1)), value_w.max(1));
             let value_color = match field {
-                SettingField::DefaultDirtyOnly | SettingField::AutoRemote => {
+                SettingField::DefaultDirtyOnly | SettingField::AutoRemote | SettingField::AutoCheckUpdates => {
                     if value == "开" {
                         theme::GREEN
                     } else {
@@ -201,8 +217,8 @@ impl App {
                 Rect::new(inner.x, row_y, content_w as u16, 1),
             );
             self.hit_regions.push(HitRegion {
-                rect: Rect::new(inner.x, row_y, inner.width, 1),
-                id: HitId::SettingsRow(idx),
+                rect: Rect::new(inner.x, row_y, content_w as u16, 1),
+                id: HitId::SettingsSlot(vis),
             });
         }
         if has_scrollbar {
@@ -218,10 +234,17 @@ impl App {
         }
         // 底部提示行
         let hint_y = rows_y + rows_h as u16;
-        let hint_text = if let Some(&field) = fields.get(self.settings.selected) {
-            format!(" 当前项：{} · {}", field.label(), self.setting_hint(field))
+        let current = fields[self.settings.selected];
+        let hint_text = if let Some(field) = hover_field {
+            format!(" 点击：{} · {}", field.label(), self.setting_hint(field))
+        } else if (scroll..scroll + rows_h).contains(&self.settings.selected) {
+            format!(
+                " 当前项：{} · {}",
+                current.label(),
+                self.setting_hint(current)
+            )
         } else {
-            String::new()
+            format!(" Enter 定位：{}", current.label())
         };
         frame.render_widget(
             Paragraph::new(Line::from(vec![sp(

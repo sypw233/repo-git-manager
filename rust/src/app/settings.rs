@@ -1,6 +1,108 @@
 use super::*;
+use crate::update::Install;
 
 impl App {
+    pub fn check_updates(&mut self, manual: bool) {
+        if !self.update.can_check() {
+            if manual {
+                self.show_toast(&self.update.install_status(), theme::ACCENT);
+            }
+            return;
+        }
+        self.update.checking = true;
+        self.update.install = Install::Idle;
+        self.update.manual = manual;
+        self.update.next_check = None;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(AppEvent::UpdateChecked(crate::update::check(manual)));
+        });
+    }
+
+    pub(super) fn finish_update_check(
+        &mut self,
+        result: Result<(crate::update::Release, Duration), &'static str>,
+    ) {
+        self.update.checking = false;
+        if !self.update.manual && !self.config.auto_check_updates {
+            return;
+        }
+        let retry = match result {
+            Ok((release, delay)) => {
+                self.update.error = None;
+                self.update.latest = Some(release);
+                delay
+            }
+            Err(error) => {
+                self.update.error = Some(error);
+                Duration::from_secs(3600)
+            }
+        };
+        self.update.next_check = Some(Instant::now() + retry);
+        if self.update.manual {
+            let color = if self.update.error.is_some() {
+                theme::RED
+            } else {
+                theme::GREEN
+            };
+            self.show_toast(&self.update.status(), color);
+        } else if self.update.error.is_none()
+            && self.update.latest.as_ref().is_some_and(|r| r.newer)
+            && self.mode == Mode::List
+            && self.toast.is_none()
+            && self.menu.is_none()
+            && self.input.is_none()
+        {
+            self.show_toast(
+                &format!("{} · 按 , 进入设置安装更新", self.update.status()),
+                theme::GREEN,
+            );
+        }
+    }
+
+    fn confirm_install(&mut self) {
+        if !self.update.can_check() || self.update.available().is_none() {
+            self.check_updates(true);
+            return;
+        }
+        if let Some(tag) = self.update.available() {
+            self.update.install = Install::Confirm(tag.into());
+            self.mode = Mode::Confirm;
+            self.hover = None;
+            self.toast = None;
+        }
+    }
+
+    pub(super) fn start_install(&mut self) {
+        let Install::Confirm(tag) = std::mem::take(&mut self.update.install) else { return };
+        self.update.install = Install::Downloading(0);
+        self.mode = Mode::Settings;
+        self.hover = None;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::update::prepare(tag, |n| {
+                let _ = tx.send(AppEvent::UpdateProgress(n));
+            });
+            let _ = tx.send(AppEvent::UpdateReady(result));
+        });
+    }
+
+    pub(super) fn finish_install(&mut self, result: Result<crate::update::Prepared, &'static str>) {
+        let color = match result.and_then(crate::update::Prepared::install) {
+            Ok(tag) => {
+                self.update.install = Install::Installed(tag);
+                self.update.latest = None;
+                self.update.next_check = None;
+                theme::GREEN
+            }
+            Err(error) => {
+                self.update.install = Install::Failed(error);
+                theme::RED
+            }
+        };
+        self.show_toast(&self.update.install_status(), color);
+    }
+
     pub fn open_settings(&mut self) {
         if self.busy {
             return;
@@ -21,8 +123,22 @@ impl App {
         self.maybe_load_cursor_remote();
     }
 
+    pub(crate) fn setting_disabled(&self, field: SettingField) -> bool {
+        self.config.low_bandwidth
+            && matches!(field, SettingField::DimPopups | SettingField::MenuShadow)
+    }
+
     pub fn setting_value(&self, field: SettingField) -> String {
         match field {
+            SettingField::AutoCheckUpdates => if self.config.auto_check_updates {
+                "开"
+            } else {
+                "关"
+            }
+            .into(),
+            SettingField::CheckUpdates => self.update.status(),
+            SettingField::InstallUpdate => self.update.install_status(),
+            SettingField::CopyReleaseUrl => "GitHub Releases".into(),
             SettingField::SyncOutput => match self.config.sync_output {
                 None => "自动",
                 Some(true) => "开启",
@@ -109,20 +225,22 @@ impl App {
             _ => None,
         };
         let base = match field {
+            SettingField::AutoCheckUpdates => "每天检查 GitHub 正式版，安装前需确认",
+            SettingField::InstallUpdate => "校验后替换当前程序，重启生效",
+            SettingField::CheckUpdates => return format!("当前 v{} · 跳过缓存", crate::VERSION),
+            SettingField::CopyReleaseUrl => "复制最新正式版页面地址",
             SettingField::SyncOutput => "自动仅对 ≥1 KiB 的更新发送同步标记",
             SettingField::LowBandwidth => "降低连续交互帧率，关闭阴影和可选压暗",
-            SettingField::MenuShadow | SettingField::DimPopups if self.config.low_bandwidth => {
-                "请先关闭低带宽模式"
-            }
+            _ if self.setting_disabled(field) => "请先关闭低带宽模式",
             SettingField::DimPopups => "危险操作确认始终压暗背景",
             SettingField::MenuShadow => "切换菜单右侧和下方阴影",
             SettingField::Diagnostics => "查看上一帧的耗时与输出量",
-            SettingField::AcpModel => "Enter 获取并选择模型",
+            SettingField::AcpModel => "获取并选择模型",
             SettingField::CommitPrompt => "编辑生成规范和多行模板",
-            SettingField::DefaultSort => "Enter 切换字段",
-            SettingField::DefaultSortDesc => "Enter 切换方向",
-            SettingField::DefaultDirtyOnly | SettingField::AutoRemote => "Enter 切换开关",
-            _ => "Enter 编辑",
+            SettingField::DefaultSort => "切换字段",
+            SettingField::DefaultSortDesc => "切换方向",
+            SettingField::DefaultDirtyOnly | SettingField::AutoRemote => "切换开关",
+            _ => "编辑",
         };
         match env_override {
             Some(var) => format!("{} · 环境变量 {} 覆盖", base, var),
@@ -174,6 +292,18 @@ impl App {
             return;
         };
         match field {
+            SettingField::AutoCheckUpdates => {
+                self.config.auto_check_updates = !self.config.auto_check_updates;
+                self.persist_config(&format!("{}：{}", field.label(), self.setting_value(field)));
+                if self.config.auto_check_updates {
+                    self.check_updates(false);
+                }
+            }
+            SettingField::CheckUpdates => self.check_updates(true),
+            SettingField::InstallUpdate => self.confirm_install(),
+            SettingField::CopyReleaseUrl => {
+                self.copy_with_toast(crate::update::RELEASES, "发布链接")
+            }
             SettingField::Diagnostics => self.diagnostics = true,
             SettingField::SyncOutput
             | SettingField::LowBandwidth
@@ -190,7 +320,7 @@ impl App {
                     SettingField::LowBandwidth => {
                         self.config.low_bandwidth = !self.config.low_bandwidth
                     }
-                    _ if self.config.low_bandwidth => return,
+                    _ if self.setting_disabled(field) => return,
                     SettingField::DimPopups => self.config.dim_popups = !self.config.dim_popups,
                     _ => self.config.menu_shadow = !self.config.menu_shadow,
                 }
@@ -270,21 +400,15 @@ impl App {
         self.ensure_settings_visible();
     }
 
-    pub(crate) fn ensure_settings_visible(&mut self) {
-        let h = self.settings.view_h.max(1);
-        if self.settings.selected < self.settings.scroll {
-            self.settings.scroll = self.settings.selected;
-        } else if self.settings.selected >= self.settings.scroll + h {
-            self.settings.scroll = self.settings.selected + 1 - h;
-        }
-        let max_scroll = SettingField::ALL.len().saturating_sub(h);
-        if self.settings.scroll > max_scroll {
-            self.settings.scroll = max_scroll;
-        }
-        self.settings.max_scroll = max_scroll;
+    pub(crate) fn ensure_settings_visible(&mut self) -> bool {
+        let s = &mut self.settings;
+        let old = s.scroll;
+        s.scroll = old.clamp((s.selected + 1).saturating_sub(s.view_h.max(1)), s.selected);
+        old != s.scroll
     }
 
     pub(super) fn handle_settings_key(&mut self, key: KeyEvent) {
+        self.hover = None;
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.close_settings(),
             KeyCode::Up | KeyCode::Char('k') => self.settings_move(-1),
@@ -294,7 +418,9 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => self.settings_edge(false),
             KeyCode::End | KeyCode::Char('G') => self.settings_edge(true),
             KeyCode::Enter | KeyCode::Char('\n') | KeyCode::Char(' ') => {
-                self.activate_setting_row();
+                if !self.ensure_settings_visible() {
+                    self.activate_setting_row();
+                }
             }
             KeyCode::Char('r') => self.open_model_picker(),
             _ => {}
@@ -342,7 +468,7 @@ impl App {
                 },
             ],
             box_rect: Rect::default(),
-            list_height: 10,
+            list_height: 0,
             scroll_max: 0,
         });
         self.mode = Mode::Settings;

@@ -17,6 +17,7 @@ pub struct Config {
     pub default_sort_desc: bool,
     pub default_dirty_only: bool,
     pub auto_remote: bool,
+    pub auto_check_updates: bool,
     pub sync_output: Option<bool>,
     pub low_bandwidth: bool,
     pub dim_popups: bool,
@@ -35,6 +36,7 @@ impl Default for Config {
             default_sort_desc: false,
             default_dirty_only: false,
             auto_remote: true,
+            auto_check_updates: true,
             sync_output: None,
             low_bandwidth: false,
             dim_popups: false,
@@ -151,6 +153,7 @@ impl Config {
         if let Some(b) = v.get("auto_remote").and_then(|x| x.as_bool()) {
             cfg.auto_remote = b;
         }
+        cfg.auto_check_updates = v["auto_check_updates"].as_bool().unwrap_or(cfg.auto_check_updates);
         cfg.sync_output = v["sync_output"].as_bool();
         cfg.commit_prompt = v["commit_prompt"].as_str().unwrap_or_default().to_string();
         cfg.low_bandwidth = v["low_bandwidth"].as_bool().unwrap_or(cfg.low_bandwidth);
@@ -177,6 +180,7 @@ impl Config {
             "default_sort_desc": self.default_sort_desc,
             "default_dirty_only": self.default_dirty_only,
             "auto_remote": self.auto_remote,
+            "auto_check_updates": self.auto_check_updates,
             "sync_output": self.sync_output,
             "low_bandwidth": self.low_bandwidth,
             "dim_popups": self.dim_popups,

@@ -13,6 +13,7 @@ mod store;
 mod text;
 mod theme;
 mod types;
+mod update;
 
 use std::collections::HashSet;
 use std::env;
@@ -223,5 +224,8 @@ fn run_tui(root: String, opts: DiscoverOptions) -> io::Result<()> {
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
     let mut app = App::new(root, opts, config::Config::load());
     app.start_load(true);
+    if app.config.auto_check_updates {
+        app.check_updates(false);
+    }
     display::run(&mut app, &mut stdout)
 }
