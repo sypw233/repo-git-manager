@@ -203,11 +203,12 @@ fn context_commit_keeps_selection_and_modal_file_scope() {
 #[test]
 fn filtered_menu_keeps_its_targets_when_remotes_arrive() {
     let mut app = App::new(String::new(), DiscoverOptions::default(), Config::default());
-    for path in ["sdk/visible", "sdk/hidden"] {
+    // 保持两个可见仓库，确保被测行仍是目录而不是合并后的仓库。
+    for path in ["sdk/visible", "sdk/second", "sdk/hidden"] {
         app.store.repos.push(RepoInfo {
             abs_path: path.into(),
             path: path.into(),
-            dirty: path == "sdk/visible",
+            dirty: path != "sdk/hidden",
             ..Default::default()
         });
         app.pending_remote.insert(path.into());
@@ -228,11 +229,66 @@ fn filtered_menu_keeps_its_targets_when_remotes_arrive() {
     let ContextTarget::Dir { repos, .. } = &ctx else {
         panic!("expected directory")
     };
-    assert_eq!(repos.len(), 1);
+    assert_eq!(repos.len(), 2);
     assert_eq!(repos[0].remote, "origin");
     app.execute_menu_action(MenuAction::DirSelect, Some(ctx));
-    assert_eq!(app.store.selection.len(), 1);
-    assert!(app.store.selection.contains("sdk/visible"));
+    assert_eq!(app.store.selection, HashSet::from(["sdk/visible".into(), "sdk/second".into()]));
+}
+
+#[test]
+fn rule_editor_switches_fields_preserves_filter_and_clears_selection_outside_rule() {
+    let mut app = App::new(String::new(), DiscoverOptions::default(), Config::default());
+    let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
+    app.store.set_filter("sdk");
+    app.store.selection.extend(["sdk_en".into(), "sdk_de".into()]);
+    app.handle_key(KeyCode::Char('p').into());
+    app.handle_paste("sdk_??");
+    app.handle_key(KeyCode::Enter.into());
+    assert!(app.input.as_ref().unwrap().error.is_some());
+    app.handle_key(KeyCode::Tab.into());
+    app.handle_paste("sdk_en");
+    terminal.draw(|f| app.render(f)).unwrap();
+    let button = |app: &App, id| app.hit_regions.iter().find(|r| r.id == id).unwrap().rect;
+    let field = button(&app, HitId::RuleMatch);
+    app.handle_left_down(field.x, field.y);
+    assert_eq!(app.input.as_ref().unwrap().value, "sdk_??");
+    app.handle_key(KeyCode::Enter.into());
+    assert_eq!(app.opts.rule, Some(RepoRule::new("sdk_??", "sdk_en").unwrap()));
+    app.handle_app_event(AppEvent::Load {
+        seq: app.load_seq,
+        msg: LoadMessage::Done { repos: vec![test_repo("sdk_en", "main")] },
+    });
+    assert_eq!(app.store.selection, HashSet::from(["sdk_en".into()]));
+    assert_eq!(app.store.filter, "sdk");
+    app.dispatch_toolbar("repo_rule");
+    app.handle_key(KeyCode::Esc.into());
+    assert!(app.opts.rule.is_some());
+    app.dispatch_toolbar("repo_rule");
+    terminal.draw(|f| app.render(f)).unwrap();
+    let clear = button(&app, HitId::RuleClear);
+    app.handle_left_down(clear.x, clear.y);
+    assert!(app.opts.rule.is_none() && app.input.is_none());
+}
+
+#[test]
+fn rule_template_supports_single_value_and_manual_mode() {
+    let mut config = Config::default();
+    config.repo_rules.push(crate::config::RuleTemplate {
+        name: "语言".into(), pattern: "sdk_??".into(), keep: "sdk_{value}".into(),
+    });
+    let mut app = App::new(String::new(), DiscoverOptions::default(), config);
+    app.handle_key(KeyCode::Char('p').into());
+    app.handle_paste("en");
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    app.handle_key(KeyCode::Enter.into());
+    assert_eq!(app.opts.rule.as_ref().unwrap().keep.pattern(), "sdk_en");
+    app.handle_key(KeyCode::Char('p').into());
+    assert_eq!(app.input.as_ref().unwrap().value, "en");
+    app.handle_key(KeyCode::F(2).into());
+    assert_eq!(app.input.as_ref().unwrap().value, "sdk_??");
+    app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    assert!(app.opts.rule.is_none());
 }
 
 #[test]

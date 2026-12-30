@@ -19,6 +19,7 @@ mod diff;
 mod picker;
 mod settings;
 mod result;
+mod rules;
 
 type ButtonLayout<K> = (Vec<(K, String, bool, u16, u16)>, Option<u16>, Vec<(String, String)>);
 
@@ -161,6 +162,8 @@ impl App {
             self.draw_picker(frame, area);
         } else if self.editing_prompt() {
             self.draw_prompt_editor(frame, area);
+        } else if matches!(self.input.as_ref().map(|i| &i.purpose), Some(crate::app::InputPurpose::RepoRule(_))) {
+            self.draw_rule_editor(frame, area);
         } else if self.input.is_some() {
             let mut rect = centered(area, 78, 6);
             if filtering { rect.y = area.bottom() - rect.height - 1; }
@@ -300,9 +303,9 @@ impl App {
                     " 多词 AND · -词排除 · @dirty/@behind/@selected 等  Enter 确认  Esc 清除",
                     " Enter 确认 Esc 清除",
                 ),
-                Some(crate::app::InputPurpose::Province) => (
-                    " 省份代码如 sx · Enter 应用 · Esc 清除省份",
-                    " Enter 应用 Esc 清除",
+                Some(crate::app::InputPurpose::RepoRule(_)) => (
+                    " Tab 切换输入框 · Enter 应用 · Ctrl+R 清除规则 · Esc 取消",
+                    " Enter 应用 Esc 取消",
                 ),
                 Some(crate::app::InputPurpose::OpenRoot) => (
                     " 输入目录路径（相对当前根目录，支持 ~/）· Tab 补全 · Ctrl+U 清空 · Enter 打开 · Esc 取消",
@@ -1464,10 +1467,7 @@ impl App {
         frame.render_widget(blk, rect);
         let y = inner.y;
 
-        let is_filter = matches!(
-            input.purpose,
-            crate::app::InputPurpose::Filter | crate::app::InputPurpose::Province
-        );
+        let is_filter = matches!(input.purpose, crate::app::InputPurpose::Filter);
         let is_open_root = matches!(input.purpose, crate::app::InputPurpose::OpenRoot);
         let cancel_label = if is_filter { " 清除 Esc " } else { " 取消 Esc " };
         let confirm_label = if is_open_root { " 打开 Enter " } else { " 确认 Enter " };

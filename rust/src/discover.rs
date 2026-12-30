@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex};
 
+use wildmatch::WildMatch;
+
+use crate::config::RuleTemplate;
 use crate::git::read_repo_status;
 use crate::types::RepoInfo;
 
@@ -28,7 +31,47 @@ pub struct DiscoverOptions {
     pub nested_depth: usize,
     pub follow_symlinks: bool,
     pub ignore: HashSet<String>,
-    pub province: Option<String>,
+    pub rule: Option<RepoRule>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepoRule {
+    pub pattern: WildMatch,
+    pub keep: WildMatch,
+    pub template: Option<(String, String)>,
+}
+
+impl RepoRule {
+    pub fn new(pattern: &str, keep: &str) -> Result<Self, String> {
+        if pattern.trim().is_empty() || keep.trim().is_empty() {
+            return Err("请同时填写匹配规则和保留规则".into());
+        }
+        Ok(Self {
+            pattern: WildMatch::new_case_insensitive(pattern.trim()),
+            keep: WildMatch::new_case_insensitive(keep.trim()),
+            template: None,
+        })
+    }
+
+    pub fn from_template(template: &RuleTemplate, value: &str) -> Result<Self, String> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err("请输入模板参数".into());
+        }
+        let mut rule = Self::new(
+            &template.pattern.replace("{value}", value),
+            &template.keep.replace("{value}", value),
+        )?;
+        rule.template = Some((template.name.clone(), value.into()));
+        Ok(rule)
+    }
+
+    fn allows(&self, path: &Path) -> bool {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return true;
+        };
+        !self.pattern.matches(name) || self.keep.matches(name)
+    }
 }
 
 impl DiscoverOptions {
@@ -89,35 +132,25 @@ pub fn discover_repos(root_abs: &str, opts: &DiscoverOptions) -> Vec<String> {
         &mut found,
         &mut visited,
     );
-    if let Some(province) = &opts.province {
-        found.retain(|path| matches_province(Path::new(path), province));
+    if let Some(rule) = &opts.rule {
+        found.retain(|path| rule.allows(Path::new(path)));
     }
     found.sort();
     found
 }
 
-pub fn is_province_code(code: &str) -> bool {
-    code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic())
-}
-
-fn matches_province(path: &Path, province: &str) -> bool {
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return true;
-    };
-    match name.split_once('_') {
-        Some((prefix, code)) if prefix.eq_ignore_ascii_case("cmcc") && is_province_code(code) => {
-            code.eq_ignore_ascii_case(province)
-        }
-        _ => true,
-    }
-}
-
 #[test]
-fn province_only_filters_exact_cmcc_repo_names() {
-    for path in ["a/cmcc_sx", "CMCC_SX", "cmcc_common", "cmcc_bj/other", "other_bj"] {
-        assert!(matches_province(Path::new(path), "sx"), "{path}");
+fn rules_only_restrict_matching_repository_names() {
+    let rule = RepoRule::new("sdk_??", "sdk_en").unwrap();
+    for path in ["a/sdk_en", "SDK_EN", "sdk_common", "sdk_fr/other", "other_fr"] {
+        assert!(rule.allows(Path::new(path)), "{path}");
     }
-    assert!(!matches_province(Path::new("a/cmcc_bj"), "sx"));
+    assert!(!rule.allows(Path::new("a/sdk_fr")));
+    assert!(!rule.allows(Path::new("sdk_中文")));
+    let rule = RepoRule::new("platform_*", "platform_linux*").unwrap();
+    assert!(rule.allows(Path::new("platform_linux")));
+    assert!(rule.allows(Path::new("platform_linux_arm")));
+    assert!(!rule.allows(Path::new("platform_mac")));
 }
 
 #[allow(clippy::too_many_arguments)]
