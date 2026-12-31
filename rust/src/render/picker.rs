@@ -16,9 +16,11 @@ impl App {
     ) {
         let term_w = area.width.max(30);
         let term_h = area.height.max(10);
-        let box_w = 28u16.max(96u16.min(term_w.saturating_sub(4)));
+        let history = p.action == crate::types::ActionId::Log;
+        let max_width = if history { 136 } else { 96 };
+        let box_w = 28u16.max(max_width.min(term_w.saturating_sub(4)));
         let inner_w = box_w.saturating_sub(4) as usize;
-        let visible_rows = p.items.len().clamp(1, 12);
+        let visible_rows = p.items.len().clamp(1, if history { 30 } else { 12 });
         let box_h = 7u16.max(term_h.saturating_sub(2).min(visible_rows as u16 + 4));
         let left = (term_w.saturating_sub(box_w)) / 2;
         let top = (term_h.saturating_sub(box_h)) / 2;
@@ -37,12 +39,17 @@ impl App {
         let inner = blk.inner(box_rect);
         frame.render_widget(blk, box_rect);
         // 摘要
-        let summary = fit(&format!(" {}", p.summary), inner.width as usize);
+        let (summary, color) = self
+            .toast
+            .as_ref()
+            .filter(|_| matches!(p.kind, crate::app::PickerKind::History(_)))
+            .map_or((&p.summary, theme::ACCENT), |t| (&t.message, t.color));
+        let summary = fit(&format!(" {summary}"), inner.width as usize);
         frame.render_widget(
             Paragraph::new(Line::from(vec![Span::styled(
                 summary,
                 Style::default()
-                    .fg(theme::ACCENT)
+                    .fg(color)
                     .bg(theme::PANEL_ALT)
                     .add_modifier(Modifier::BOLD),
             )]))
@@ -111,7 +118,11 @@ impl App {
                 } else {
                     &item.hint
                 };
-                let hint_w = display_width(hint_text).min(content_w.saturating_sub(14).max(4));
+                let hint_w = display_width(hint_text).min(if history {
+                    content_w / 3
+                } else {
+                    content_w.saturating_sub(14).max(4)
+                });
                 let label_w = content_w
                     .saturating_sub(2 + if hint_w > 0 { hint_w + 1 } else { 0 })
                     .max(4);
@@ -172,6 +183,8 @@ impl App {
                 (true, "more") => "+",
                 (true, "refresh") => "刷新",
                 (true, "manual") => "输入",
+                (true, "copy") => "复制",
+                (true, "cancel") if history => "返回",
                 (true, "cancel") => "取消",
                 (true, "back") => "返回",
                 _ => &btn.label,

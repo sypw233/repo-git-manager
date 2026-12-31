@@ -7,6 +7,7 @@ mod diff;
 mod discover;
 mod display;
 mod git;
+mod history;
 mod refs;
 mod render;
 mod store;

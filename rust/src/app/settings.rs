@@ -184,6 +184,7 @@ impl App {
             }
             SettingField::Concurrency => self.config.concurrency.to_string(),
             SettingField::DefaultSort => self.config.default_sort.label().to_string(),
+            SettingField::PathDisplay => format!("{} ▾", self.config.path_display.label()),
             SettingField::DefaultSortDesc => {
                 if self.config.default_sort_desc {
                     "降序 ↓".to_string()
@@ -238,6 +239,7 @@ impl App {
             SettingField::AcpModel => "获取并选择模型",
             SettingField::CommitPrompt => "编辑生成规范和多行模板",
             SettingField::DefaultSort => "切换字段",
+            SettingField::PathDisplay => "选择详情、Diff 和提交窗口的路径显示方式",
             SettingField::DefaultSortDesc => "切换方向",
             SettingField::DefaultDirtyOnly | SettingField::AutoRemote => "切换开关",
             _ => "编辑",
@@ -327,6 +329,7 @@ impl App {
                 self.persist_config(&format!("{}：{}", field.label(), self.setting_value(field)));
             }
             SettingField::AcpModel => self.open_model_picker(),
+            SettingField::PathDisplay => self.open_path_display_menu(),
             SettingField::DefaultSort => {
                 let idx = SortField::ALL
                     .iter()
@@ -384,6 +387,27 @@ impl App {
         }
     }
 
+    fn open_path_display_menu(&mut self) {
+        let slot = self.settings.selected.saturating_sub(self.settings.scroll);
+        let row = self.hit_regions.iter().find(|r| r.id == HitId::SettingsSlot(slot))
+            .map_or(self.settings.box_rect, |r| r.rect);
+        let entries: Vec<_> = PathDisplay::ALL.iter().enumerate().map(|(i, &mode)| {
+            MenuEntry::item(
+                &format!("{}. {}", i + 1, mode.label()),
+                &mode.format("sdk/frameworks/base/services/Main.java", 21),
+                MenuAction::PathDisplay(mode), true, false, mode == self.config.path_display,
+            )
+        }).collect();
+        self.menu = Some(MenuState {
+            kind: MenuKind::PathDisplay,
+            title: "文件路径显示".into(),
+            summary: String::new(),
+            selected: entries.iter().position(|e| e.active).unwrap_or(0),
+            visible_rows: entries.len(), entries, scroll: 0,
+            x: row.x + 20, y: row.bottom(), box_rect: Rect::default(), ctx: None,
+        });
+    }
+
     fn settings_move(&mut self, delta: isize) {
         let len = SettingField::ALL.len() as isize;
         let next = (self.settings.selected as isize + delta).clamp(0, len - 1) as usize;
@@ -431,6 +455,7 @@ impl App {
         self.picker_seq += 1;
         let seq = self.picker_seq;
         self.picker = Some(PickerState {
+            merges: HashSet::new(),
             push: None,
             branch_lists: Vec::new(),
             kind: PickerKind::Model,

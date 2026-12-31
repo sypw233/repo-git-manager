@@ -113,7 +113,7 @@ fn args_status(_: &str) -> Vec<String> {
     vec!["status".into(), "-sb".into()]
 }
 fn args_log(_: &str) -> Vec<String> {
-    vec!["log".into(), "-5".into(), "--oneline".into()]
+    vec!["log".into(), "-30".into(), "--oneline".into()]
 }
 fn args_stash(_: &str) -> Vec<String> {
     vec![
@@ -228,8 +228,8 @@ pub fn actions() -> Vec<ActionDef> {
         ActionDef {
             id: ActionId::Log,
             key: "l",
-            title: "log",
-            description: "git log -5 --oneline",
+            title: "提交历史 Log",
+            description: "浏览提交、文件和 Diff",
             args: args_log,
             steps: None,
             prompt: None,
@@ -514,7 +514,7 @@ pub fn unavailable_reason(action: ActionId, repo: &RepoInfo) -> Option<String> {
         }
         ActionId::Status => None,
         ActionId::Log => {
-            if repo.last_commit.is_empty() {
+            if repo.head.is_empty() && repo.last_commit.is_empty() {
                 Some("无提交".to_string())
             } else {
                 None

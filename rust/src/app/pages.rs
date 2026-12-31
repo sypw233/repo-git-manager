@@ -5,6 +5,8 @@ pub enum PickerKind {
     Branch,
     Push,
     Commit,
+    HistoryRepos,
+    History(usize),
     Model,
 }
 
@@ -27,6 +29,7 @@ pub struct PickerButton {
 
 #[derive(Debug, Clone)]
 pub struct PickerState {
+    pub(super) merges: HashSet<usize>,
     pub(super) push: Option<push::PushPicker>,
     pub(super) branch_lists: Vec<BranchList>,
     pub kind: PickerKind,
@@ -133,19 +136,31 @@ fn branch_items(lists: &[BranchList]) -> Vec<PickerItem> {
 
 #[derive(Debug, Clone)]
 pub struct DiffState {
+    pub full: bool,
+    pub changes: Vec<usize>,
+    pub focus_change: Option<usize>,
+    pub history: Option<Box<HistoryDiff>>,
     pub repo: RepoInfo,
     pub files: Arc<[ChangedFile]>,
     pub selected: usize,
     pub file_scroll: usize,
     pub scroll: usize,
-    pub diff: Option<FileDiff>,
+    pub diff: Option<Arc<FileDiff>>,
     pub loading: bool,
+    pub retried: bool,
     pub error: Option<String>,
     pub seq: u64,
     pub view_h: usize,
     pub max_scroll: usize,
     pub files_view: Rect,
     pub wrapped: Vec<ratatui::text::Line<'static>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HistoryDiff {
+    pub comparing: bool,
+    pub picker: PickerState,
+    pub revision: Option<Arc<crate::diff::Revision>>,
 }
 
 impl DiffState {
@@ -179,6 +194,7 @@ pub struct ResultState {
 
 #[derive(Debug, Clone)]
 pub struct ConfirmState {
+    pub history: Option<Box<(PickerState, crate::history::Plan)>>,
     pub prechecked: Vec<Option<String>>,
     pub origin: Mode,
     pub scroll: usize,

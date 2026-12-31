@@ -67,7 +67,10 @@ impl App {
             display_path,
             from_diff,
         };
-        let entries = self.build_file_context_entries(&file);
+        let mut entries = self.build_file_context_entries(&file);
+        if from_diff && self.in_history_diff() {
+            entries.retain(|e| !matches!(e.action, MenuAction::FileAction(_)));
+        }
         self.open_context_menu(ctx, entries, "文件操作", x, y);
     }
 
@@ -196,7 +199,7 @@ impl App {
                     ActionId::Pull => "拉取 Pull".to_string(),
                     ActionId::Push => "指定分支推送 Push…".to_string(),
                     ActionId::Status => "查看状态 Status".to_string(),
-                    ActionId::Log => "查看最近提交 Log".to_string(),
+                    ActionId::Log => "提交历史 Log".to_string(),
                     ActionId::AddAll => "暂存全部 Add -A".to_string(),
                     ActionId::UnstageAll => "取消暂存 Unstage".to_string(),
                     ActionId::Commit if targets.len() == 1 => "按文件提交… Commit".to_string(),

@@ -225,6 +225,12 @@ impl App {
 
     fn draw_header(&mut self, frame: &mut Frame, rect: Rect) {
         let width = rect.width as usize;
+        if let Some(h) = self.diff.as_ref().and_then(|d| d.history.as_ref()) {
+            let p = &h.picker;
+            let title = format!(" 历史 Diff · 只读 │ {} │ {}", p.items[p.selected].label, p.primary_path);
+            frame.render_widget(Paragraph::new(truncate(&title, width)).style(Style::default().fg(theme::ACCENT).bg(theme::PANEL_ALT)), rect);
+            return;
+        }
         let badge = match &self.update.install {
             crate::update::Install::Installed(_) => Some(" 已更新 · 请重启 ".into()),
             crate::update::Install::Downloading(n) => Some(format!(" 下载中 {n}% ")),
@@ -308,6 +314,8 @@ impl App {
             } else {
                 (" ↑↓ 选择 · Enter 确认 · 数字键直选 · Esc 关闭（也可鼠标点击）", " ↑↓ Enter 数字 Esc")
             }
+        } else if self.picker.as_ref().is_some_and(|p| p.action == crate::types::ActionId::Log) {
+            (" ↑↓ 选择 · Enter 查看 · Esc 返回", " Enter 查看 Esc 返回")
         } else if self.picker.is_some() {
             (
                 " ↑↓ 选择 · Enter 确认 · r 刷新 · i 手动输入 · Esc 取消（可点击按钮/滚轮）",
@@ -339,9 +347,13 @@ impl App {
                     " ↑↓ 滚动 PgUp/PgDn Esc 返回",
                 ),
                 Mode::Confirm => (" 点击按钮 或 y 确认 · n/Esc 取消", " y 确认 n/Esc 取消"),
+                Mode::Diff if self.in_history_diff() => (
+                    " ↑↓/jk 切换文件 · f 全文/差异 · [ ] 跳转改动 · y 复制提交哈希 · Esc 返回历史",
+                    " ↑↓ 文件 · f 全文 · Esc 返回",
+                ),
                 Mode::Diff => (
-                    " ↑↓/jk 切换文件  PgUp/PgDn 滚动 diff  g/G 顶/底  右键/m 文件菜单  滚轮/点击/工具栏  Esc/d 返回",
-                    " ↑↓ 文件 PgUp/PgDn 滚动 Esc 返回",
+                    " ↑↓/jk 切换文件  f 全文/差异  [ ] 跳转改动  PgUp/PgDn 滚动  g/G 顶/底  右键/m 文件菜单  Esc/d 返回",
+                    " ↑↓ 文件 · f 全文 · Esc 返回",
                 ),
                 Mode::Help => (
                     " ↑↓/PgUp/PgDn 滚动帮助  Esc / ? / q 关闭 · 可点击顶部按钮",
@@ -998,13 +1010,8 @@ impl App {
                             theme::YELLOW
                         };
                         let mark = if checked { "✓" } else { " " };
-                        let label = format!(
-                            " [{}] {}{}",
-                            mark,
-                            pad_right(&file.xy, 3),
-                            file.path
-                        );
-                        let text = truncate(&label, inner.width as usize);
+                        let prefix = format!(" [{mark}] {}", pad_right(&file.xy, 3));
+                        let text = self.config.path_display.with_prefix(&prefix, &file.path, inner.width as usize);
                         let fg = if hovered { theme::BRIGHT } else { color };
                         let bg = if hovered { theme::HOVER_BG } else { theme::PANEL };
                         lines.push((
@@ -1388,17 +1395,29 @@ impl App {
 
     fn draw_confirm(&mut self, frame: &mut Frame, area: Rect) {
         let Some(confirm) = self.confirm.as_mut() else { return };
-        let Some(def) = find_action(confirm.action) else { return };
-        let command = crate::actions::action_command(&def, &confirm.arg);
         let n = confirm.targets.len();
         let width = 84.min(area.width - 2);
         let cols = (width - 5) as usize;
         let push = confirm.action == crate::types::ActionId::Push;
         let skipped = confirm.prechecked.iter().flatten().count();
-        let preview = if push { format!("推送  {}\n命令  {command}", confirm.arg) } else { format!("命令  {command}") };
+        let (heading, preview) = if let Some(history) = &confirm.history {
+            let (picker, plan) = history.as_ref();
+            let repo = &confirm.targets[0];
+            let label = &picker.items[picker.selected].label;
+            let preview = format!("仓库  {} · {} @ {}\n目标  {}\n{}\n命令  {}", repo.path, repo.branch, &plan.tip[..8], label, plan.op.effect(), plan.command());
+            (format!(" {} · 仅当前仓库", plan.op.label()), preview)
+        } else {
+            let Some(def) = find_action(confirm.action) else { return };
+            let command = crate::actions::action_command(&def, &confirm.arg);
+            if push {
+                (format!(" 推送 {} 个仓库 · 跳过 {skipped}", n - skipped), format!("推送  {}\n命令  {command}", confirm.arg))
+            } else {
+                (format!(" 不可逆操作 · {n} 个仓库"), format!("命令  {command}"))
+            }
+        };
         let mut lines: Vec<_> = wrap_text(&preview, cols).into_iter()
             .map(|s| Line::from(sp(s, theme::ACCENT))).collect();
-        for (i, repo) in confirm.targets.iter().enumerate() {
+        for (i, repo) in confirm.targets.iter().enumerate().filter(|_| confirm.history.is_none()) {
             let mut path = format!("{}. {}", i + 1, repo.path);
             if let Some(Some(reason)) = confirm.prechecked.get(i) { path.push_str(&format!(" · 跳过：{reason}")); }
             lines.extend(wrap_text(&path, cols).into_iter().map(Line::from));
@@ -1416,7 +1435,6 @@ impl App {
         let hint = if confirm.max_scroll > 0 {
             format!(" ↑↓ / 滚轮  {}–{} / {}", scroll + 1, scroll + view, lines.len())
         } else { String::new() };
-        let heading = if push { format!(" 推送 {} 个仓库 · 跳过 {skipped}", n - skipped) } else { format!(" 不可逆操作 · {n} 个仓库") };
         frame.render_widget(Line::from(sp_bold(heading, theme::RED)),
             Rect::new(inner.x, inner.y, inner.width, 1));
         let total = lines.len();
@@ -1430,8 +1448,11 @@ impl App {
     }
 
     fn draw_confirm_buttons(&mut self, frame: &mut Frame, inner: Rect) {
-        let yes_label = " [y] 确认执行 ";
-        let no_label = " [n / Esc] 取消 ";
+        let (yes_label, no_label) = if inner.width < 32 {
+            (" [y] 确认 ", " [Esc] 取消 ")
+        } else {
+            (" [y] 确认执行 ", " [n / Esc] 取消 ")
+        };
         let yes_w = display_width(yes_label) as u16;
         let no_w = display_width(no_label) as u16;
         let gap = 2u16;
@@ -1618,7 +1639,11 @@ impl App {
         frame.render_widget(blk, box_rect);
         let mut y = inner.y;
         if is_context {
-            let summary = fit(&format!(" {}", menu.summary), inner.width as usize);
+            let summary = if let Some(crate::app::ContextTarget::File { display_path, .. }) = &menu.ctx {
+                self.config.path_display.with_prefix(" 目标：", display_path, inner.width as usize)
+            } else {
+                fit(&format!(" {}", menu.summary), inner.width as usize)
+            };
             frame.render_widget(
                 Paragraph::new(Line::from(vec![Span::styled(
                     summary,
@@ -1693,8 +1718,11 @@ impl App {
                     } else {
                         theme::TEXT
                     };
-                    let hint_w = if menu.kind == MenuKind::Sync && content_w < 3 + max_label + max_hint {
+                    let hint_w = if matches!(menu.kind, MenuKind::Sync | MenuKind::PathDisplay) && content_w < 3 + max_label + max_hint {
                         0
+                    } else if is_context && content_w < 3 + max_label + max_hint {
+                        let available = content_w.saturating_sub(3 + display_width(&entry.label));
+                        display_width(&entry.hint).min(available.max(4))
                     } else if max_hint > 0 {
                         max_hint.min(content_w.saturating_sub(10).max(4))
                     } else {

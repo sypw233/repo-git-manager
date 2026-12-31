@@ -1,5 +1,7 @@
 use super::*;
 
+const HISTORY_PAGE: usize = 30;
+
 impl App {
     pub(super) fn open_picker(
         &mut self,
@@ -12,7 +14,11 @@ impl App {
             self.open_model_picker();
             return;
         }
-        let Some(primary) = targets.first().cloned() else {
+        let index = match kind {
+            PickerKind::History(index) => index,
+            _ => 0,
+        };
+        let Some(primary) = targets.get(index).cloned() else {
             return;
         };
         let origin_batch = self.mode == Mode::Batch;
@@ -22,9 +28,13 @@ impl App {
             PickerKind::Push => "推送 · 选择远端",
             PickerKind::Branch => "切换分支",
             PickerKind::Commit => "重置到提交",
+            PickerKind::HistoryRepos => "提交历史 · 选择仓库",
+            PickerKind::History(_) => "提交历史 Log",
             PickerKind::Model => "选择 AI 模型",
         };
         let summary = match kind {
+            PickerKind::HistoryRepos => format!("{} 个仓库 · Enter 查看历史", targets.len()),
+            PickerKind::History(_) => format!("正在读取 {} 的提交…", primary.path),
             PickerKind::Push => format!("正在读取 {} 个仓库的远端与分支…", targets.len()),
             PickerKind::Branch => format!("正在读取 {} 个仓库的本地分支…", targets.len()),
             PickerKind::Commit => format!(
@@ -52,7 +62,12 @@ impl App {
                     danger: true,
                 },
             ],
-            PickerKind::Commit => vec![
+            PickerKind::HistoryRepos => vec![PickerButton {
+                id: "cancel".into(),
+                label: "返回 Esc".into(),
+                danger: false,
+            }],
+            PickerKind::Commit | PickerKind::History(_) => vec![
                 PickerButton {
                     id: "more".into(),
                     label: "加载更多 +".into(),
@@ -79,7 +94,21 @@ impl App {
         if kind == PickerKind::Push {
             buttons.retain(|b| b.id != "manual");
         }
+        if matches!(kind, PickerKind::History(_)) {
+            self.toast = None;
+            buttons[2] = PickerButton {
+                id: "copy".into(),
+                label: "复制哈希 y".into(),
+                danger: false,
+            };
+            buttons[3] = PickerButton {
+                id: "cancel".into(),
+                label: "返回 Esc".into(),
+                danger: false,
+            };
+        }
         self.picker = Some(PickerState {
+            merges: HashSet::new(),
             push: None,
             branch_lists: Vec::new(),
             kind,
@@ -95,6 +124,7 @@ impl App {
                 PickerKind::Push => "无可用远端或本地分支".into(),
                 PickerKind::Branch => "没有本地分支（按 i 手动输入）".to_string(),
                 PickerKind::Commit => "没有提交（按 i 手动输入 ref）".to_string(),
+                PickerKind::HistoryRepos | PickerKind::History(_) => "没有可查看的提交".into(),
                 PickerKind::Model => String::new(),
             },
             has_more: false,
@@ -138,10 +168,33 @@ impl App {
                     let _ = tx.send(AppEvent::Branches { seq, lists });
                 });
             }
-            PickerKind::Commit => {
-                let repo_abs2 = repo_abs.clone();
+            PickerKind::HistoryRepos => {
+                let p = self.picker.as_mut().unwrap();
+                p.loading = false;
+                p.items = targets
+                    .iter()
+                    .map(|repo| {
+                        let reason = unavailable_reason(ActionId::Log, repo);
+                        PickerItem {
+                            label: repo.path.clone(),
+                            hint: repo.branch.clone(),
+                            value: repo.abs_path.clone(),
+                            active: false,
+                            disabled: reason.is_some(),
+                            reason: reason.unwrap_or_default(),
+                        }
+                    })
+                    .collect();
+                p.selected = p.items.iter().position(|it| !it.disabled).unwrap_or(0);
+            }
+            PickerKind::Commit | PickerKind::History(_) => {
+                let limit = if kind == PickerKind::Commit {
+                    10
+                } else {
+                    HISTORY_PAGE
+                };
                 std::thread::spawn(move || {
-                    let result = list_commits(&repo_abs2, 0, 10);
+                    let result = list_commits(&repo_abs, "HEAD", 0, limit);
                     let _ = tx.send(AppEvent::Commits {
                         seq,
                         skip: 0,
@@ -206,6 +259,13 @@ impl App {
             self.choose_push(value);
             return;
         }
+        if let PickerKind::History(index) = kind {
+            if !p.loading_more {
+                self.toast = None;
+                self.open_history_diff(index, value, None);
+            }
+            return;
+        }
         let action = p.action;
         let targets = p.targets.clone();
         let skip = p.skip_unavailable;
@@ -219,7 +279,16 @@ impl App {
                     .collect();
                 self.start_batch(action, &value, targets, skip, checks);
             }
-            PickerKind::Push => unreachable!(),
+            PickerKind::Push | PickerKind::History(_) => unreachable!(),
+            PickerKind::HistoryRepos => {
+                let index = p.selected;
+                self.mode = if p.origin_batch {
+                    Mode::Batch
+                } else {
+                    Mode::List
+                };
+                self.open_picker(PickerKind::History(index), action, targets, skip);
+            }
             PickerKind::Commit => {
                 self.mode = if p.origin_batch {
                     Mode::Batch
@@ -245,6 +314,13 @@ impl App {
             _ if p.origin_batch => Mode::Batch,
             _ => Mode::List,
         };
+        if let PickerKind::History(index) = p.kind {
+            self.toast = None;
+            if p.targets.len() > 1 {
+                self.open_picker(PickerKind::HistoryRepos, ActionId::Log, p.targets, true);
+                self.picker.as_mut().unwrap().selected = index;
+            }
+        }
         self.hover = None;
     }
 
@@ -272,6 +348,13 @@ impl App {
         if self
             .picker
             .as_ref()
+            .is_some_and(|p| p.action == ActionId::Log)
+        {
+            return;
+        }
+        if self
+            .picker
+            .as_ref()
             .is_some_and(|p| p.kind == PickerKind::Push)
         {
             self.manual_push_target();
@@ -296,9 +379,11 @@ impl App {
         let Some(p) = self.picker.as_mut() else {
             return;
         };
-        if p.kind != PickerKind::Commit {
-            return;
-        }
+        let (index, limit) = match p.kind {
+            PickerKind::Commit => (0, 10),
+            PickerKind::History(i) => (i, HISTORY_PAGE),
+            _ => return,
+        };
         if p.loading_more || p.loading {
             return;
         }
@@ -307,16 +392,14 @@ impl App {
             return;
         }
         p.loading_more = true;
-        p.summary = format!(
-            "目标：{} · 正在加载更多提交…",
-            picker_target_summary(&p.targets)
-        );
+        p.summary = format!("正在加载更多提交… · {}", p.primary_path);
         let seq = p.seq;
         let skip = p.items.len();
-        let abs = p.targets[0].abs_path.clone();
+        let abs = p.targets[index].abs_path.clone();
+        let tip = p.items[0].value.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let result = list_commits(&abs, skip, 10);
+            let result = list_commits(&abs, &tip, skip, limit);
             let _ = tx.send(AppEvent::Commits { seq, skip, result });
         });
     }
@@ -324,6 +407,8 @@ impl App {
     pub(super) fn handle_picker_key(&mut self, key: KeyEvent) {
         self.hover = None;
         match key.code {
+            KeyCode::Char('y') => self.copy_history_hash(),
+            KeyCode::Char('m') | KeyCode::F(10) | KeyCode::Menu => self.history_menu(None),
             KeyCode::Backspace | KeyCode::Left => self.push_back(),
             KeyCode::Esc => self.picker_cancel(),
             KeyCode::Up | KeyCode::Char('k') => self.picker_move(-1),
@@ -358,12 +443,28 @@ impl App {
 
     pub(super) fn handle_picker_button(&mut self, id: &str) {
         match id {
+            "copy" => self.copy_history_hash(),
             "back" => self.push_back(),
             "refresh" => self.picker_refresh(),
             "manual" => self.picker_manual_input(),
             "cancel" => self.picker_cancel(),
             "more" => self.picker_load_more(),
             _ => {}
+        }
+    }
+
+    fn copy_history_hash(&mut self) {
+        let Some(p) = self
+            .picker
+            .as_mut()
+            .filter(|p| matches!(p.kind, PickerKind::History(_)))
+        else {
+            return;
+        };
+        p.reveal_selected();
+        if let Some(item) = p.items.get(p.selected) {
+            let hash = item.value.clone();
+            self.copy_with_toast(&hash, "提交哈希");
         }
     }
 }

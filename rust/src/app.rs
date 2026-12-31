@@ -24,6 +24,7 @@ use crate::discover::{map_pool, spawn_load_repos, DiscoverOptions, LoadMessage};
 use crate::git::{commit_selected, load_remote_for, read_repo_status};
 use crate::refs::{list_branches, list_commits, BranchList};
 use crate::store::{RepoStore, SyncFilter};
+use crate::text::PathDisplay;
 use crate::theme;
 use crate::types::{
     ActionId, BatchResult, ChangedFile, FileDiff, ListRow, RepoInfo, SortField,
@@ -105,6 +106,7 @@ pub enum SettingField {
     DefaultSort,
     DefaultSortDesc,
     DefaultDirtyOnly,
+    PathDisplay,
     AutoRemote,
     AutoCheckUpdates,
     CheckUpdates,
@@ -118,7 +120,7 @@ pub enum SettingField {
 }
 
 impl SettingField {
-    pub const ALL: [SettingField; 18] = [
+    pub const ALL: [SettingField; 19] = [
         SettingField::AcpCommand,
         SettingField::AcpTimeout,
         SettingField::AcpModel,
@@ -127,6 +129,7 @@ impl SettingField {
         SettingField::DefaultSort,
         SettingField::DefaultSortDesc,
         SettingField::DefaultDirtyOnly,
+        SettingField::PathDisplay,
         SettingField::AutoRemote,
         SettingField::AutoCheckUpdates,
         SettingField::CheckUpdates,
@@ -148,6 +151,7 @@ impl SettingField {
             SettingField::DefaultSort => "默认排序",
             SettingField::DefaultSortDesc => "默认排序方向",
             SettingField::DefaultDirtyOnly => "启动仅看改动",
+            SettingField::PathDisplay => "文件路径显示",
             SettingField::AutoRemote => "自动获取远端",
             SettingField::AutoCheckUpdates => "自动检查更新",
             SettingField::CheckUpdates => "立即检查更新",
@@ -187,6 +191,7 @@ pub struct ToastState {
 
 #[derive(Debug, Clone)]
 pub enum InputPurpose {
+    HistoryName(crate::history::Operation, Box<PickerState>),
     PushTarget(Box<PickerState>),
     Filter,
     OpenRoot,
@@ -215,6 +220,7 @@ pub struct InputState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuKind {
     Sort,
+    PathDisplay,
     Sync,
     Overflow,
     Context,
@@ -229,10 +235,12 @@ pub enum EntryKind {
 
 #[derive(Debug, Clone)]
 pub enum MenuAction {
+    History(history::HistoryAction),
     None,
     Toolbar(String),
     SortField(SortField),
     SortDir(bool),
+    PathDisplay(PathDisplay),
     Sync(SyncFilter),
     ContextGit(ActionId),
     ContextOpenDiff,
@@ -376,6 +384,7 @@ pub struct MenuState {
 mod commit;
 mod context;
 mod diff;
+mod history;
 mod picker;
 mod push;
 mod settings;
@@ -396,6 +405,7 @@ pub enum AppEvent {
     PushRefs { seq: u64, lists: Vec<Result<crate::refs::PushRefs, String>> },
     Commits { seq: u64, skip: usize, result: Result<(Vec<crate::refs::CommitInfo>, bool), String> },
     DiffLoaded { seq: u64, result: FileDiff },
+    HistoryLoaded { seq: u64, result: Result<(crate::diff::Revision, Vec<ChangedFile>), String> },
     CommitDone { repo_abs: String, result: Result<String, String> },
     CommitAi { seq: u64, result: Result<String, String> },
     Models { seq: u64, result: Result<acp::AcpModels, String> },
@@ -503,6 +513,7 @@ pub struct App {
     pub refresh_toast: Option<(String, Color)>,
     pub term_size: (u16, u16),
     pub diff_seq: u64,
+    diff_cache: diff::DiffCache,
     pub picker_seq: u64,
     ai_seq: u64,
     pub quit: bool,
@@ -584,11 +595,22 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
             ],
         ),
         (
-            "查看 Diff",
+            "提交历史 Log",
+            vec![
+                ("L / 右键 Log / 批量 l", "浏览当前分支历史，多仓库先选仓库"),
+                ("点击提交 / Enter", "只读查看提交详情、文件与 Diff，合并提交对比第一父提交"),
+                ("右键提交 / m / F10", "对比 HEAD、复制哈希或标题、新建分支或标签、检出、撤销、拣选、重置。写操作确认后只作用于当前仓库"),
+                ("+ / r / Esc", "再加载 30 条 / 刷新 / 返回上一级，y 复制提交哈希"),
+            ],
+        ),
+        (
+            "工作区 Diff",
             vec![
                 ("d", "打开当前仓库 Diff；目录行打开首个有改动仓库"),
                 ("点击详情中的变更文件", "直接打开该文件 Diff"),
                 ("↑ / ↓ 或 k / j", "切换文件"),
+                ("f / 完整文件", "切换全文与仅差异，保留增删高亮。历史 Diff 和区间对比同样支持"),
+                ("[ / ]", "跳到上一处或下一处改动，到达边界后循环"),
                 ("PgUp / PgDn", "滚动 diff 内容"),
                 ("g / G", "滚动到顶部 / 底部"),
                 ("鼠标点击 / 滚轮 / 拖动", "左侧滚动文件列表，右侧滚动差异正文。点击文件切换，右键打开文件菜单"),
@@ -606,6 +628,7 @@ pub fn help_content() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> 
                 ("AI 提交提示词", "Enter 换行，Ctrl+U 清空，Ctrl+R 恢复默认，Ctrl+S 保存，Esc 放弃。自定义模板优先于历史风格。"),
                 ("ACP 命令 / 超时 / 并发", "Enter 编辑后保存；模型和 ACP 配置在下一次 AI 生成提交信息时生效，默认排序/仅改动立即应用"),
                 ("配置文件", "保存至 ~/.config/repo-git-manager/config.json（RGM_CONFIG 可覆盖路径）；RGM_ACP_COMMAND / RGM_ACP_TIMEOUT / RGM_CONCURRENCY 环境变量优先"),
+                ("文件路径显示", "默认保留首尾。打开下拉菜单可选保留末尾、仅文件名或保留开头。右键复制路径可获取完整路径。"),
                 ("设置弹窗操作", "↑↓ 选择 · Enter 编辑/切换 · Space 切换开关 · r 刷新模型列表 · Esc 关闭；支持鼠标点击、滚轮和按钮"),
                 ("显示与性能", "同步更新默认对 ≥1 KiB 的帧发送 DEC 2026。低带宽模式将连续交互限制到 30 帧/秒并关闭装饰效果。危险确认始终压暗背景。"),
                 ("安装更新", "按 , 进入设置，选择「立即检查更新」和「安装更新」。按 y 确认后下载并校验当前平台的正式版，替换程序，重启生效。自动检查每天一次。"),
@@ -724,6 +747,7 @@ impl App {
             refresh_toast: None,
             term_size: (120, 36),
             diff_seq: 0,
+            diff_cache: Default::default(),
             picker_seq: 0,
             ai_seq: 0,
             quit: false,
@@ -1047,6 +1071,8 @@ impl App {
                 self.menu.as_ref().map(|m| m.kind == MenuKind::Sort).unwrap_or(false),
                 false,
             ),
+            ("diff".to_string(), "Diff d".to_string(), false, false),
+            ("log".to_string(), "历史 L".to_string(), false, false),
             ("select_all".to_string(), "全选 a".to_string(), false, false),
             (
                 "clear".to_string(),
@@ -1075,7 +1101,6 @@ impl App {
                 false,
                 false,
             ),
-            ("diff".to_string(), "Diff d".to_string(), false, false),
             ("batch".to_string(), "批量 Enter".to_string(), false, false),
             ("settings".to_string(), "设置 ,".to_string(), false, false),
             ("help".to_string(), "帮助 ?".to_string(), false, false),
@@ -1104,6 +1129,7 @@ impl App {
             "open_dir" => self.open_root_input(),
             "fold_all" => self.toggle_collapse_all(),
             "diff" => self.enter_diff(None),
+            "log" => self.trigger_batch_action(find_action(ActionId::Log).unwrap()),
             "batch" => self.open_batch_menu(),
             "settings" => self.open_settings(),
             "help" => self.open_help(),
@@ -1180,6 +1206,7 @@ impl App {
         self.toast = None;
         self.scroll_drag = None;
         self.diff_seq += 1;
+        self.diff_cache = Default::default();
         self.picker_seq += 1;
         self.start_load(true);
         self.show_toast(&format!("已打开目录：{}", new_root), theme::ACCENT);
@@ -1213,12 +1240,15 @@ impl App {
     }
 
     fn submit_input(&mut self) {
+        if matches!(self.input.as_ref().map(|i| &i.purpose), Some(InputPurpose::HistoryName(..))) {
+            return self.submit_history_name();
+        }
         if matches!(self.input.as_ref().map(|i| &i.purpose), Some(InputPurpose::PushTarget(_))) {
             return self.submit_push_target();
         }
         let Some(input) = self.input.clone() else { return };
         match &input.purpose {
-            InputPurpose::PushTarget(_) => unreachable!(),
+            InputPurpose::PushTarget(_) | InputPurpose::HistoryName(..) => unreachable!(),
             InputPurpose::OpenRoot => {
                 let raw = input.value.trim().to_string();
                 match resolve_dir_input(&self.root, &raw) {
@@ -1350,7 +1380,7 @@ impl App {
     fn cancel_input(&mut self) {
         let Some(input) = self.input.take() else { return };
         match input.purpose {
-            InputPurpose::PushTarget(picker) => self.picker = Some(*picker),
+            InputPurpose::PushTarget(picker) | InputPurpose::HistoryName(_, picker) => self.picker = Some(*picker),
             InputPurpose::OpenRoot | InputPurpose::SettingText { .. } => {}
             InputPurpose::Filter => {
                 self.store.set_filter("");
@@ -1546,6 +1576,7 @@ impl App {
 
     fn execute_menu_action(&mut self, action: MenuAction, ctx: Option<ContextTarget>) {
         match action {
+            MenuAction::History(action) => self.history_action(action),
             MenuAction::None => {}
             MenuAction::PaneCopySelection(pane) => {
                 self.copy_pane_selection(pane);
@@ -1575,6 +1606,10 @@ impl App {
             MenuAction::Sync(filter) => {
                 self.store.set_sync_filter(filter);
                 self.refresh_sync_filter();
+            }
+            MenuAction::PathDisplay(mode) => {
+                self.config.path_display = mode;
+                self.persist_config(&format!("文件路径显示：{}", mode.label()));
             }
             MenuAction::SortField(field) => {
                 self.store.set_sort(field, None);
@@ -1714,6 +1749,7 @@ impl App {
                     }
                 }
             }
+            MenuAction::FileAction(_) if self.in_history_diff() => {}
             MenuAction::FileAction(action_id) => {
                 if let Some(ContextTarget::File {
                     repo, file, ..
@@ -1983,6 +2019,7 @@ impl App {
 
     fn open_confirm(&mut self, action: ActionId, arg: String, targets: Vec<RepoInfo>, skip_unavailable: bool) {
         self.confirm = Some(ConfirmState {
+            history: None,
             prechecked: Vec::new(),
             origin: self.mode,
             scroll: 0,
@@ -2005,6 +2042,9 @@ impl App {
         }
         let Some(confirm) = self.confirm.take() else { return };
         self.mode = Mode::List;
+        if let Some(history) = confirm.history {
+            return self.execute_history(history.1, confirm.targets[0].clone());
+        }
         self.start_batch(confirm.action, &confirm.arg, confirm.targets, confirm.skip_unavailable, confirm.prechecked);
     }
 
@@ -2017,6 +2057,7 @@ impl App {
         }
         if let Some(confirm) = self.confirm.take() {
             self.mode = confirm.origin;
+            if let Some(history) = confirm.history { self.picker = Some(history.0); }
             self.hover = None;
         }
     }
@@ -2027,6 +2068,10 @@ impl App {
             return;
         }
         match action_id {
+            ActionId::Log => {
+                let kind = if targets.len() == 1 { PickerKind::History(0) } else { PickerKind::HistoryRepos };
+                self.open_picker(kind, action_id, targets, true);
+            }
             ActionId::Push => self.open_picker(PickerKind::Push, action_id, targets, true),
             ActionId::Checkout => self.open_picker(PickerKind::Branch, action_id, targets, skip_unavailable),
             ActionId::ResetHard => self.open_picker(PickerKind::Commit, action_id, targets, skip_unavailable),
@@ -2076,25 +2121,7 @@ impl App {
         } else {
             format!("{} {}", def.title, arg)
         };
-        self.result = Some(ResultState {
-            action: action_id,
-            title: title.clone(),
-            results: Vec::new(),
-            counts: (0, 0, 0),
-            width: 0,
-            wrapped: Vec::new(),
-            total,
-            done: 0,
-            executing: true,
-        });
-        self.mode = Mode::Result;
-        self.busy = true;
-        self.result_scroll = 0;
-        self.result_sel = None;
-        self.result_lines.clear();
-        self.result_view = None;
-        self.pane_drag = None;
-        self.hover = None;
+        self.begin_results(action_id, title, total);
         self.set_status(&format!("正在执行 {}（0/{}）…", def.title, total), theme::YELLOW);
         let tx = self.tx.clone();
         let arg_owned = arg.to_string();
@@ -2113,6 +2140,28 @@ impl App {
             );
             let _ = tx.send(AppEvent::BatchDone { results });
         });
+    }
+
+    fn begin_results(&mut self, action_id: ActionId, title: String, total: usize) {
+        self.result = Some(ResultState {
+            action: action_id,
+            title,
+            results: Vec::new(),
+            counts: (0, 0, 0),
+            width: 0,
+            wrapped: Vec::new(),
+            total,
+            done: 0,
+            executing: true,
+        });
+        self.mode = Mode::Result;
+        self.busy = true;
+        self.result_scroll = 0;
+        self.result_sel = None;
+        self.result_lines.clear();
+        self.result_view = None;
+        self.pane_drag = None;
+        self.hover = None;
     }
 
     fn spawn_refresh(&mut self, targets: Vec<RepoInfo>, toast: Option<(String, Color)>) {
@@ -2332,7 +2381,8 @@ impl App {
             }
             AppEvent::Commits { seq, skip, result } => {
                 let Some(p) = self.picker.as_mut() else { return };
-                if p.seq != seq || p.kind != PickerKind::Commit {
+                let history = matches!(p.kind, PickerKind::History(_));
+                if p.seq != seq || (!history && p.kind != PickerKind::Commit) {
                     return;
                 }
                 p.loading = false;
@@ -2342,11 +2392,13 @@ impl App {
                     Ok((commits, has_more)) => {
                         if skip == 0 {
                             p.items.clear();
+                            p.merges.clear();
                         }
                         for c in commits {
+                            if c.merge { p.merges.insert(p.items.len()); }
                             p.items.push(PickerItem {
                                 label: format!("{} {}", c.short, c.subject),
-                                hint: format!("{} · {}", c.author, c.date),
+                                hint: format!("{} · {}", c.date, c.author),
                                 active: false,
                                 disabled: false,
                                 reason: String::new(),
@@ -2355,13 +2407,17 @@ impl App {
                         }
                         p.has_more = has_more;
                         p.error = None;
-                        p.summary = format!(
-                            "目标：{} · 列表来自 {}（已加载 {} 条，{}）",
-                            picker_target_summary(&p.targets),
-                            path,
-                            p.items.len(),
-                            if has_more { "可加载更多" } else { "已全部加载" }
-                        );
+                        let count = p.items.len();
+                        p.summary = if history {
+                            let more = if has_more { "+" } else { "" };
+                            format!("{count} 条{more} · {path} · 右键/m 操作 · Enter 查看 Diff")
+                        } else {
+                            format!(
+                                "目标：{} · 列表来自 {}（已加载 {} 条，{}）",
+                                picker_target_summary(&p.targets), path, count,
+                                if has_more { "可加载更多" } else { "已全部加载" }
+                            )
+                        };
                         if p.selected >= p.items.len() {
                             p.selected = p.items.len().saturating_sub(1);
                         }
@@ -2376,7 +2432,7 @@ impl App {
                                 path,
                                 e
                             );
-                            p.empty_text = format!("读取提交失败：{}（按 i 手动输入 ref）", e);
+                            p.empty_text = if history { format!("读取提交失败：{e}") } else { format!("读取提交失败：{}（按 i 手动输入 ref）", e) };
                         } else {
                             p.has_more = true;
                             p.summary = format!(
@@ -2454,20 +2510,8 @@ impl App {
                     }
                 }
             }
-            AppEvent::DiffLoaded { seq, result } => {
-                let Some(diff) = self.diff.as_mut() else { return };
-                if diff.seq != seq {
-                    return;
-                }
-                diff.loading = false;
-                if let Some(err) = &result.error {
-                    diff.error = Some(err.clone());
-                }
-                diff.diff = Some(result);
-                diff.wrapped.clear();
-                diff.scroll = 0;
-                self.diff_scroll = 0;
-            }
+            AppEvent::DiffLoaded { seq, result } => self.finish_diff(seq, result),
+            AppEvent::HistoryLoaded { seq, result } => self.finish_history(seq, result),
             AppEvent::CommitDone { repo_abs, result } => {
                 if let Some(modal) = self.commit_modal.as_mut() {
                     modal.submitting = false;
@@ -2539,6 +2583,7 @@ impl App {
     pub fn minimum_size(&self) -> (u16, u16) {
         match self.mode {
             Mode::Commit => (44, 16),
+            Mode::Confirm if self.confirm.as_ref().is_some_and(|c| c.history.is_some()) => (30, 10),
             Mode::Confirm => (38, 10),
             Mode::Settings => (30, 13),
             _ => (30, 10),
@@ -2653,6 +2698,10 @@ impl App {
 
     fn handle_menu_key(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Char('y') if self.picker.as_ref().is_some_and(|p| matches!(p.kind, PickerKind::History(_))) => {
+                self.menu = None;
+                self.history_action(history::HistoryAction::Hash);
+            }
             KeyCode::Esc => {
                 self.menu = None;
             }
@@ -2874,6 +2923,7 @@ impl App {
             KeyCode::Char('o') => self.open_root_input(),
             KeyCode::Char('r') => self.refresh_current_row(),
             KeyCode::Char('d') => self.enter_diff(None),
+            KeyCode::Char('L') => self.dispatch_toolbar("log"),
             KeyCode::Char('c') => self.open_commit_modal_current(),
             KeyCode::Char('P') => self.trigger_batch_action(find_action(ActionId::Push).unwrap()),
             KeyCode::Char('m') | KeyCode::F(10) => self.open_context_for_cursor(None),
@@ -3458,6 +3508,13 @@ impl App {
     }
 
     fn handle_right_down(&mut self, x: u16, y: u16) {
+        if self.picker.is_some() && !self.menu.as_ref().is_some_and(|m| rect_contains(m.box_rect, x, y)) {
+            self.menu = None;
+            if let Some(HitId::PickerSlot(slot)) = self.hit_at(x, y) {
+                self.history_menu(Some((slot, x, y)));
+            }
+            return;
+        }
         if self.mode == Mode::Commit {
             return;
         }

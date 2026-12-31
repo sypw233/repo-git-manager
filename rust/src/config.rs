@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
+use crate::text::PathDisplay;
 use crate::types::SortField;
 
 #[derive(Clone, Debug)]
@@ -16,6 +17,7 @@ pub struct Config {
     pub default_sort: SortField,
     pub default_sort_desc: bool,
     pub default_dirty_only: bool,
+    pub path_display: PathDisplay,
     pub auto_remote: bool,
     pub auto_check_updates: bool,
     pub sync_output: Option<bool>,
@@ -35,6 +37,7 @@ impl Default for Config {
             default_sort: SortField::Path,
             default_sort_desc: false,
             default_dirty_only: false,
+            path_display: PathDisplay::Middle,
             auto_remote: true,
             auto_check_updates: true,
             sync_output: None,
@@ -150,6 +153,9 @@ impl Config {
         if let Some(b) = v.get("default_dirty_only").and_then(|x| x.as_bool()) {
             cfg.default_dirty_only = b;
         }
+        if let Some(mode) = PathDisplay::ALL.into_iter().find(|m| v["path_display"] == m.key()) {
+            cfg.path_display = mode;
+        }
         if let Some(b) = v.get("auto_remote").and_then(|x| x.as_bool()) {
             cfg.auto_remote = b;
         }
@@ -179,6 +185,7 @@ impl Config {
             "default_sort": sort_to_str(self.default_sort),
             "default_sort_desc": self.default_sort_desc,
             "default_dirty_only": self.default_dirty_only,
+            "path_display": self.path_display.key(),
             "auto_remote": self.auto_remote,
             "auto_check_updates": self.auto_check_updates,
             "sync_output": self.sync_output,

@@ -12,17 +12,46 @@ impl App {
             Paragraph::new("").style(Style::default().bg(theme::PANEL_ALT)),
             toolbar_rect,
         );
-        let labels = [
-            ("back", "← 返回 Esc".into(), false),
+        let history = self.in_history_diff();
+        let full = self.diff.as_ref().is_some_and(|d| d.full);
+        let mut labels = vec![
+            (
+                "back",
+                if history {
+                    "← 历史 Esc"
+                } else {
+                    "← 返回 Esc"
+                }
+                .into(),
+                false,
+            ),
+            (
+                "full",
+                if full {
+                    "仅差异 f"
+                } else {
+                    "完整文件 f"
+                }
+                .into(),
+                false,
+            ),
             ("prev", "文件↑ k".into(), false),
             ("next", "文件↓ j".into(), false),
+            ("prev_change", "上一处 [".into(), false),
+            ("next_change", "下一处 ]".into(), false),
             ("pgup", "上页 PgUp".into(), false),
             ("pgdn", "下页 PgDn".into(), false),
             ("top", "顶部 g".into(), false),
             ("bottom", "底部 G".into(), false),
-            ("all", "全选 a".into(), false),
-            ("commit", "提交… c".into(), false),
         ];
+        if history {
+            labels.insert(6, ("copy", "复制哈希 y".into(), false));
+        } else {
+            labels.extend([
+                ("all", "全选 a".into(), false),
+                ("commit", "提交… c".into(), false),
+            ]);
+        }
         let avail = (rect.width as usize).saturating_sub(2);
         let (visible, more_x, hidden) = Self::layout_buttons(&labels, None, avail);
         let base_x = rect.x + 1;
@@ -77,17 +106,24 @@ impl App {
             return;
         };
         // 左侧文件列表
-        let selected_files_count = diff
-            .files
-            .iter()
-            .filter(|f| self.is_commit_file_selected(&diff.repo.abs_path, &f.path))
-            .count();
-        let file_title = format!(
-            "变更文件 ({}{}) · 已选 {}",
-            diff.files.len(),
-            if diff.repo.changes_truncated { "+" } else { "" },
-            selected_files_count
-        );
+        let comparing = diff.history.as_ref().is_some_and(|h| h.comparing);
+        let file_title = if comparing {
+            format!("区间差异 ({})", diff.files.len())
+        } else if history {
+            format!("提交文件 ({})", diff.files.len())
+        } else {
+            let selected_files_count = diff
+                .files
+                .iter()
+                .filter(|f| self.is_commit_file_selected(&diff.repo.abs_path, &f.path))
+                .count();
+            format!(
+                "变更文件 ({}{}) · 已选 {}",
+                diff.files.len(),
+                if diff.repo.changes_truncated { "+" } else { "" },
+                selected_files_count
+            )
+        };
         let left_blk = block(&file_title, theme::BORDER, theme::PANEL, BorderType::Plain);
         let left_inner = left_blk.inner(left_rect);
         frame.render_widget(left_blk, left_rect);
@@ -131,7 +167,14 @@ impl App {
                 } else {
                     " "
                 };
-                let xy_color = if file.xy == "??" {
+                let xy_color = if history {
+                    match file.xy.as_str() {
+                        "A" => theme::GREEN,
+                        "D" => theme::RED,
+                        "R" => theme::ACCENT,
+                        _ => theme::YELLOW,
+                    }
+                } else if file.xy == "??" {
                     theme::MUTED
                 } else if file.xy.chars().next().map(|c| c != '.').unwrap_or(false) {
                     theme::GREEN
@@ -144,12 +187,14 @@ impl App {
                     theme::TEXT
                 };
                 let inner_w = left_inner.width as usize - usize::from(files_len > file_h);
-                let path_w = inner_w.saturating_sub(9);
-                let checked = self
-                    .diff
-                    .as_ref()
-                    .map(|d| self.is_commit_file_selected(&d.repo.abs_path, &file.path))
-                    .unwrap_or(true);
+                let xy_x = if history { 2 } else { 6 };
+                let path_w = inner_w.saturating_sub(xy_x + 3);
+                let checked = !history
+                    && self
+                        .diff
+                        .as_ref()
+                        .map(|d| self.is_commit_file_selected(&d.repo.abs_path, &file.path))
+                        .unwrap_or(true);
                 let mark = if checked { "✓" } else { " " };
                 let check_hover = matches!(&self.hover, Some(HitId::DiffCheck(i)) if *i == idx);
                 let check_fg = if check_hover {
@@ -159,12 +204,15 @@ impl App {
                 } else {
                     theme::MUTED
                 };
+                let check = if history {
+                    String::new()
+                } else {
+                    format!("[{mark}] ")
+                };
                 let text = format!(
-                    "{} [{}] {} {}",
-                    marker,
-                    mark,
+                    "{marker} {check}{} {}",
                     pad_right(&file.xy, 2),
-                    truncate(&file.path, path_w)
+                    self.config.path_display.format(&file.path, path_w)
                 );
                 let text = fit(&text, inner_w);
                 let line = Line::from(vec![sp_bg(text, path_color, bg)]);
@@ -174,7 +222,7 @@ impl App {
                     Rect::new(left_inner.x, y, inner_w as u16, 1),
                 );
                 // 复选框单独着色
-                if inner_w >= 5 {
+                if !history && inner_w >= 5 {
                     let buf = frame.buffer_mut();
                     for col in 2..5usize {
                         if let Some(cell) = buf.cell_mut((left_inner.x + col as u16, y)) {
@@ -183,9 +231,11 @@ impl App {
                         }
                     }
                 }
-                if inner_w >= 8 {
-                    for col in 6..8 {
-                        if let Some(cell) = frame.buffer_mut().cell_mut((left_inner.x + col, y)) {
+                if inner_w >= xy_x + 2 {
+                    for col in xy_x..xy_x + 2 {
+                        if let Some(cell) =
+                            frame.buffer_mut().cell_mut((left_inner.x + col as u16, y))
+                        {
                             cell.set_fg(xy_color);
                         }
                     }
@@ -194,7 +244,7 @@ impl App {
                     rect: Rect::new(left_inner.x, y, inner_w as u16, 1),
                     id: HitId::DiffFile(idx),
                 });
-                if inner_w >= 5 {
+                if !history && inner_w >= 5 {
                     self.hit_regions.push(HitRegion {
                         rect: Rect::new(left_inner.x + 2, y, 3, 1),
                         id: HitId::DiffCheck(idx),
@@ -219,15 +269,14 @@ impl App {
 
         // 右侧 diff 内容
         let title = match self.diff.as_ref().and_then(|d| d.files.get(d.selected)) {
-            Some(file) => format!("Diff · {}", file.path),
+            Some(file) => self.config.path_display.with_prefix(
+                if full { "全文 · " } else { "Diff · " },
+                &file.path,
+                right_rect.width.saturating_sub(4) as usize,
+            ),
             None => "Diff".to_string(),
         };
-        let right_blk = block(
-            &truncate(&title, 60),
-            theme::BORDER,
-            theme::PANEL,
-            BorderType::Plain,
-        );
+        let right_blk = block(&title, theme::BORDER, theme::PANEL, BorderType::Plain);
         let right_inner = right_blk.inner(right_rect);
         frame.render_widget(right_blk, right_rect);
         let view_h = right_inner.height as usize;
@@ -242,13 +291,28 @@ impl App {
                 self.diff_sel = None;
             }
             let mut lines: Vec<Line<'static>> = Vec::new();
+            d.changes.clear();
+            if let Some(rev) = d.history.as_ref().and_then(|h| h.revision.as_ref()) {
+                for line in wrap_text(&rev.description, right_w) {
+                    lines.push(Line::from(sp(line, theme::ACCENT)));
+                }
+                lines.push(Line::from(sp("─".repeat(right_w.min(80)), theme::BORDER)));
+            }
             if d.loading {
                 lines.push(Line::from(vec![sp(" 正在加载 diff…", theme::YELLOW)]));
             } else if let Some(err) = &d.error {
-                lines.push(Line::from(vec![sp(
-                    format!(" 加载失败: {}", err),
-                    theme::RED,
-                )]));
+                for line in wrap_text(&format!(" 加载失败: {err}"), right_w) {
+                    lines.push(Line::from(sp(line, theme::RED)));
+                }
+            } else if history && d.files.is_empty() {
+                let message = if comparing {
+                    "两个提交的文件内容相同"
+                } else {
+                    "该提交没有文件改动"
+                };
+                for line in wrap_text(message, right_w) {
+                    lines.push(Line::from(sp(line, theme::MUTED)));
+                }
             } else if let Some(fd) = &d.diff {
                 if let Some(err) = &fd.error {
                     lines.push(Line::from(vec![sp(
@@ -257,7 +321,9 @@ impl App {
                     )]));
                 } else {
                     lines.push(Line::from(vec![sp_bold(
-                        format!(" {}", fd.file.path),
+                        self.config
+                            .path_display
+                            .with_prefix(" ", &fd.file.path, right_w),
                         theme::BRIGHT,
                     )]));
                     let mut summary: Vec<Span> = vec![sp(format!(" {}", fd.file.xy), theme::MUTED)];
@@ -273,7 +339,16 @@ impl App {
                     lines.push(Line::from(summary));
                     let rule_len = right_w.clamp(12, 80);
                     lines.push(Line::from(vec![sp("─".repeat(rule_len), theme::BORDER)]));
+                    if full && fd.lines.is_empty() {
+                        lines.push(Line::from(sp("空文件", theme::MUTED)));
+                    }
+                    let mut changing = false;
                     for dl in &fd.lines {
+                        let changed = matches!(dl.kind, DiffLineKind::Add | DiffLineKind::Del);
+                        if changed && !changing {
+                            d.changes.push(lines.len());
+                        }
+                        changing = changed;
                         let color = match dl.kind {
                             DiffLineKind::Add => theme::GREEN,
                             DiffLineKind::Del => theme::RED,
@@ -296,6 +371,13 @@ impl App {
         let lines = &d.wrapped;
         let line_count = lines.len();
         let max_scroll = line_count.saturating_sub(view_h);
+        if !d.loading {
+            if let Some(index) = d.focus_change.take() {
+                if let Some(row) = d.changes.get(index) {
+                    d.scroll = row.saturating_sub(2);
+                }
+            }
+        }
         let scroll = d.scroll.min(max_scroll);
         d.max_scroll = max_scroll;
         d.view_h = view_h;

@@ -118,12 +118,8 @@ impl App {
                 theme::OVERLAY_BG
             };
             let mark = if checked { "✓" } else { " " };
-            let text = format!(
-                " [{}] {} {}",
-                mark,
-                pad_right(&file.xy, 3),
-                truncate(&file.path, inner_w.saturating_sub(8))
-            );
+            let prefix = format!(" [{mark}] {}", pad_right(&file.xy, 3));
+            let text = self.config.path_display.with_prefix(&prefix, &file.path, inner_w);
             let line = Line::from(vec![Span::styled(
                 fit(&text, inner_w),
                 Style::default()

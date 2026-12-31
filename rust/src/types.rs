@@ -153,6 +153,7 @@ pub enum ActionId {
     Push,
     Status,
     Log,
+    HistoryWrite,
     Stash,
     StashPop,
     AddAll,

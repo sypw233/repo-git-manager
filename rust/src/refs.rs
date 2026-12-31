@@ -69,6 +69,7 @@ pub struct BranchInfo {
 
 #[derive(Debug, Clone)]
 pub struct CommitInfo {
+    pub merge: bool,
     pub hash: String,
     pub short: String,
     pub subject: String,
@@ -117,19 +118,32 @@ pub fn list_branches(repo_abs: &str) -> BranchList {
 
 pub fn list_commits(
     repo_abs: &str,
+    tip: &str,
     skip: usize,
     limit: usize,
 ) -> Result<(Vec<CommitInfo>, bool), String> {
-    let res = git(
+    const MAX_PAGE: u64 = 4 * 1024 * 1024;
+    let res = crate::git::run_git(
         repo_abs,
         &[
             "log",
             &format!("--skip={}", skip),
             &format!("-n{}", limit + 1),
-            "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ar",
+            "--no-show-signature",
+            "--no-color",
+            "--no-notes",
+            "-z",
+            "--date=short",
+            "--format=%H%x00%h%x00%an%x00%ad%x00%P%x00%s",
+            tip,
+            "--",
         ],
         15_000,
+        MAX_PAGE + 1,
     );
+    if res.stdout.len() as u64 > MAX_PAGE {
+        return Err("本页提交摘要超过 4 MiB".into());
+    }
     if !res.ok {
         return Err(if !res.stderr.trim().is_empty() {
             res.stderr.trim().to_string()
@@ -137,27 +151,28 @@ pub fn list_commits(
             "读取提交失败".to_string()
         });
     }
-    let lines: Vec<&str> = res.stdout.lines().filter(|l| !l.is_empty()).collect();
-    let has_more = lines.len() > limit;
     let mut commits = Vec::new();
-    for line in lines.into_iter().take(limit) {
-        let parts: Vec<&str> = line.split('\x1f').collect();
-        let hash = parts.first().copied().unwrap_or("");
-        if hash.is_empty() {
-            continue;
+    let mut fields = res.stdout.split_terminator('\0');
+    while let Some(hash) = fields.next() {
+        if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("提交哈希格式异常".into());
         }
-        let short = parts.get(1).copied().unwrap_or("");
+        let (Some(short), Some(author), Some(date), Some(parents), Some(subject)) =
+            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err("提交历史格式异常".into());
+        };
+        if commits.len() == limit {
+            return Ok((commits, true));
+        }
         commits.push(CommitInfo {
+            merge: parents.contains(' '),
             hash: hash.to_string(),
-            short: if short.is_empty() {
-                hash.chars().take(8).collect()
-            } else {
-                short.to_string()
-            },
-            subject: parts.get(2).copied().unwrap_or("").to_string(),
-            author: parts.get(3).copied().unwrap_or("").to_string(),
-            date: parts.get(4).copied().unwrap_or("").to_string(),
+            short: short.into(),
+            subject: subject.into(),
+            author: author.into(),
+            date: date.into(),
         });
     }
-    Ok((commits, has_more))
+    Ok((commits, false))
 }

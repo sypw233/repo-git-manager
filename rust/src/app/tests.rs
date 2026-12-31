@@ -61,6 +61,108 @@ fn push_filters_targets_and_returns_to_batch_on_cancel() {
 }
 
 #[test]
+fn diff_reuses_pending_and_completed_loads_but_rechecks_inputs() {
+    let root = tempfile::tempdir().unwrap();
+    let abs = root.path().to_str().unwrap();
+    let git = |args: &[&str]| {
+        let result = crate::git::git(abs, args, 5000);
+        assert!(result.ok, "{}", result.stderr);
+    };
+    git(&["init", "-q"]);
+    let a = root.path().join("a");
+    fs::write(&a, "before\n").unwrap();
+    fs::write(root.path().join("b"), "other\n").unwrap();
+    let mut app = App::new(abs.into(), DiscoverOptions::default(), Config::default());
+    app.store.repos.push(read_repo_status(abs, abs));
+    app.latest_refresh.insert(abs.into(), 1);
+    app.enter_diff_for(abs, Some("a"));
+    let seq = app.diff_seq;
+    app.dispatch_diff_button("next");
+    app.dispatch_diff_button("prev");
+    assert_eq!(app.diff.as_ref().unwrap().seq, seq);
+    assert_eq!(app.diff_seq, seq + 1);
+    let receive = |app: &mut App| {
+        let ev = app.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        app.handle_app_event(ev);
+    };
+    receive(&mut app);
+    receive(&mut app);
+    let shown = |app: &App| app.diff.as_ref().unwrap().diff.clone().unwrap();
+    let first = shown(&app);
+    assert_eq!(first.file.path, "a");
+    app.dispatch_diff_button("next");
+    assert_eq!(shown(&app).file.path, "b");
+    app.dispatch_diff_button("back");
+    app.enter_diff_for(abs, Some("a"));
+    assert!(Arc::ptr_eq(&first, &shown(&app)));
+    assert_eq!(app.diff_seq, seq + 1);
+    fs::write(&a, "updated content\n").unwrap();
+    app.load_selected_diff();
+    assert!(app.diff.as_ref().unwrap().loading);
+    receive(&mut app);
+    assert!(shown(&app).lines.iter().any(|l| l.text == "+updated content"));
+    git(&["add", "a"]);
+    app.load_selected_diff();
+    assert!(app.diff.as_ref().unwrap().loading);
+    receive(&mut app);
+    // 结果到达前文件再次变动时不能把旧结果放进缓存。
+    fs::write(&a, "temporary\n").unwrap();
+    app.load_selected_diff();
+    let stale = app.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    fs::write(&a, "latest\n").unwrap();
+    app.handle_app_event(stale);
+    receive(&mut app);
+    assert!(shown(&app).lines.iter().any(|l| l.text == "+latest"));
+    fs::write(&a, "a").unwrap();
+    app.load_selected_diff();
+    for content in ["ab", "abc"] {
+        let ev = app.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        fs::write(&a, content).unwrap();
+        app.handle_app_event(ev);
+    }
+    let diff = app.diff.as_ref().unwrap();
+    assert!(!diff.loading && diff.error.is_some());
+    app.load_selected_diff();
+    receive(&mut app);
+    assert!(shown(&app).lines.iter().any(|l| l.text == "+abc"));
+}
+
+#[test]
+fn diff_rechecks_branch_tip_when_index_and_worktree_are_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let abs = root.path().to_str().unwrap();
+    let git = |args: &[&str]| {
+        let result = crate::git::git(abs, args, 5000);
+        assert!(result.ok, "{}", result.stderr);
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "RGM test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    git(&["config", "core.hooksPath", ".git/no-hooks"]);
+    let path = root.path().join("a");
+    for line in ["first\n", "second\n"] {
+        fs::write(&path, line).unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "--no-gpg-sign", "-m", "test"]);
+    }
+    fs::write(path, "worktree\n").unwrap();
+    let mut app = App::new(abs.into(), DiscoverOptions::default(), Config::default());
+    app.store.repos.push(read_repo_status(abs, abs));
+    app.latest_refresh.insert(abs.into(), 1);
+    app.enter_diff_for(abs, None);
+    for expected in ["-second", "-first"] {
+        if expected == "-first" {
+            git(&["update-ref", "HEAD", "HEAD^"]);
+            app.load_selected_diff();
+        }
+        let ev = app.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        app.handle_app_event(ev);
+        let preview = app.diff.as_ref().unwrap().diff.as_ref().unwrap();
+        assert!(preview.lines.iter().any(|l| l.text == expected));
+    }
+}
+
+#[test]
 fn diff_toolbar_keeps_file_actions_distinct_from_back() {
     let mut app = App::new(String::new(), DiscoverOptions::default(), Config::default());
     app.store.repos.push(test_repo("repo", "main"));
@@ -68,7 +170,7 @@ fn diff_toolbar_keeps_file_actions_distinct_from_back() {
     app.enter_diff_for("repo", None);
     let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
     terminal.draw(|frame| app.render(frame)).unwrap();
-    for key in ["all", "commit", "back"] {
+    for key in ["all", "commit", "back", "full", "prev_change", "next_change"] {
         assert_eq!(
             app.hit_regions
                 .iter()
@@ -82,6 +184,44 @@ fn diff_toolbar_keeps_file_actions_distinct_from_back() {
     for key in ["all", "commit"] {
         assert!(app.toolbar_hidden.iter().any(|(k, _)| k == key));
     }
+}
+
+#[test]
+fn full_diff_toggle_keeps_async_results_separate_and_jumps_between_edits() {
+    let root = tempfile::tempdir().unwrap();
+    let abs = root.path().to_str().unwrap();
+    let git = |args: &[&str]| {
+        let result = crate::git::git(abs, args, 5000);
+        assert!(result.ok, "{}", result.stderr);
+    };
+    git(&["init", "-q"]);
+    let path = root.path().join("file");
+    let base = (0..200).map(|i| format!("row{i:03}\n")).collect::<String>();
+    fs::write(&path, &base).unwrap();
+    git(&["add", "file"]);
+    git(&["-c", "core.hooksPath=.git/no-hooks", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-m", "base"]);
+    fs::write(path, base.replace("row040", "first").replace("row160", "second")).unwrap();
+    let mut app = App::new(abs.into(), DiscoverOptions::default(), Config::default());
+    app.store.repos.push(read_repo_status(abs, abs));
+    app.latest_refresh.insert(abs.into(), 1);
+    app.enter_diff_for(abs, None);
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    app.handle_key(KeyCode::Char('f').into());
+    for _ in 0..2 {
+        let event = app.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        app.handle_app_event(event);
+    }
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert!(app.diff_lines.iter().any(|l| l == " row199"));
+    assert_eq!(app.diff_lines[app.diff_scroll + 2], "-row040");
+    app.handle_key(KeyCode::Char(']').into());
+    assert_eq!(app.diff_lines[app.diff_scroll + 2], "-row160");
+    app.dispatch_diff_button("full");
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert!(!app.diff_lines.iter().any(|l| l == " row199"));
+    assert!(app.diff_lines.iter().any(|l| l == "+second"));
+    assert!(!app.diff.as_ref().unwrap().loading);
 }
 
 #[test]
@@ -404,6 +544,101 @@ fn scrolling_from_disabled_setting_restores_hover_under_stationary_pointer() {
         terminal.draw(|f| app.render(f)).unwrap().buffer[pos].symbol(),
         "›"
     );
+}
+
+#[test]
+fn history_menu_uses_scrolled_row_and_restores_picker_on_cancel() {
+    use crate::history::Operation;
+    let mut app = App::new(String::new(), DiscoverOptions::default(), Config::default());
+    let targets = vec![test_repo("first", "main"), test_repo("second", "topic")];
+    app.open_picker(PickerKind::History(1), ActionId::Log, targets, true);
+    let commits = (0..30).map(|i| crate::refs::CommitInfo {
+        merge: i == 4,
+        hash: format!("{i:040x}"), short: format!("{i:08x}"),
+        subject: format!("change {i}"), author: "Test".into(), date: "2026-01-01".into(),
+    }).collect();
+    app.handle_app_event(AppEvent::Commits { seq: app.picker_seq, skip: 0, result: Ok((commits, false)) });
+    let mut terminal = Terminal::new(TestBackend::new(30, 13)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let row = app.hit_regions.iter().find(|r| r.id == HitId::PickerSlot(1)).unwrap().rect;
+    app.handle_scroll(row.x, row.y, 3);
+    terminal.draw(|f| app.render(f)).unwrap();
+    app.handle_right_down(row.x, row.y);
+    let menu = app.menu.as_ref().unwrap();
+    assert!(menu.summary.contains("change 4"));
+    for label in ["撤销此提交", "拣选此提交"] {
+        let item = menu.entries.iter().find(|e| e.label == label).unwrap();
+        assert!(!item.enabled && item.hint == "合并提交");
+    }
+    app.handle_key(KeyCode::End.into());
+    app.handle_key(KeyCode::Enter.into());
+    terminal.draw(|f| app.render(f)).unwrap();
+    let confirm = app.confirm.as_ref().unwrap();
+    assert_eq!(confirm.targets.len(), 1);
+    assert_eq!(confirm.targets[0].path, "second");
+    let plan = &confirm.history.as_ref().unwrap().1;
+    assert_eq!(plan.op, Operation::Hard);
+    assert_eq!(plan.hash, format!("{:040x}", 4));
+    app.handle_key(KeyCode::Esc.into());
+    let picker = app.picker.as_ref().unwrap();
+    assert_eq!((picker.selected, picker.scroll), (4, 3));
+    assert!(app.result.is_none() && app.confirm.is_none());
+    app.handle_key(KeyCode::Home.into());
+    app.handle_key(KeyCode::F(10).into());
+    let entries = &app.menu.as_ref().unwrap().entries;
+    assert!(entries.iter().any(|e| e.label == "重置 Hard" && !e.enabled));
+    assert!(entries.iter().any(|e| e.label == "撤销此提交" && e.enabled));
+}
+
+#[test]
+fn log_stays_read_only_and_restores_the_selected_commit_and_repo() {
+    let mut app = App::new(String::new(), DiscoverOptions::default(), Config::default());
+    app.mode = Mode::Batch;
+    let mut repo = test_repo("missing-history-test-repo", "main");
+    repo.head = "abc12345".into();
+    let targets = vec![test_repo("unborn", "main"), repo];
+    app.execute_action_flow(ActionId::Log, targets, true);
+    assert_eq!(app.picker.as_ref().unwrap().selected, 1);
+    app.picker_confirm();
+    app.handle_app_event(AppEvent::Commits {
+        seq: app.picker_seq,
+        skip: 0,
+        result: Ok(((0..30).map(|i| crate::refs::CommitInfo {
+            merge: false,
+            hash: format!("{i:040x}"), short: format!("{i:08x}"),
+            subject: format!("change {i}"), author: "Test".into(), date: "2026-01-01".into(),
+        }).collect(), true)),
+    });
+    let mut terminal = Terminal::new(TestBackend::new(50, 16)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    app.handle_key(key(KeyCode::End));
+    let scroll = app.picker.as_ref().unwrap().scroll;
+    assert!(scroll > 0);
+    app.handle_key(key(KeyCode::Char('i')));
+    assert!(app.input.is_none());
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.in_history_diff());
+    let seq = app.diff.as_ref().unwrap().seq;
+    app.handle_app_event(AppEvent::HistoryLoaded { seq: seq + 1, result: Err("late".into()) });
+    assert!(app.diff.as_ref().unwrap().loading);
+    app.diff.as_mut().unwrap().files = Arc::from([ChangedFile {
+        xy: "M".into(), path: "file".into(), renamed_from: None,
+    }]);
+    terminal.draw(|f| app.render(f)).unwrap();
+    app.handle_key(key(KeyCode::Char('c')));
+    assert!(app.commit_modal.is_none());
+    app.handle_key(key(KeyCode::Char('m')));
+    assert!(app.menu.as_ref().unwrap().entries.iter().all(|item| !matches!(item.action, MenuAction::FileAction(_))));
+    app.handle_key(key(KeyCode::Esc));
+    app.handle_key(key(KeyCode::Esc));
+    let p = app.picker.as_ref().unwrap();
+    assert_eq!((p.selected, p.scroll), (29, scroll));
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(app.picker.as_ref().unwrap().selected, 1);
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(app.mode, Mode::Batch);
+    assert!(app.confirm.is_none() && app.result.is_none());
 }
 
 #[test]
